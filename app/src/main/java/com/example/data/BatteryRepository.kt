@@ -632,6 +632,76 @@ class BatteryRepository internal constructor(
     }
 
     /**
+     * Atomically persists a validated device MAC address selected during discovery and marks
+     * onboarding as completed. If switching to a different MAC address than the last detected
+     * device, clears stale telemetry so readings from another device are never carried over.
+     *
+     * @return true only when the MAC is valid and DataStore persistence completes without error.
+     */
+    suspend fun completeOnboardingWithDevice(
+        macAddress: String,
+        deviceName: String? = null
+    ): Boolean {
+        val normalized = macAddress.trim().uppercase()
+        if (!NoiseBleDecoder.isValidMacAddress(normalized)) return false
+        commitMutex.withLock {
+            commitInProgress.value = true
+            var clearedOldData = false
+            try {
+                store.update { current ->
+                    val matchesDetected = current.detectedMacAddress.equals(normalized, ignoreCase = true)
+                    val changed = !current.targetMacAddress.equals(normalized, ignoreCase = true)
+                    val resolvedName = deviceName?.trim()?.takeIf { it.isNotBlank() } ?: current.deviceName
+                    if (changed && !matchesDetected) {
+                        clearedOldData = true
+                        current.copy(
+                            onboardingCompleted = true,
+                            targetMacAddress = normalized,
+                            deviceName = resolvedName,
+                            rawLeftPercent = null,
+                            rawLeftChargingState = ChargingState.UNKNOWN,
+                            rawLeftUpdatedAt = 0L,
+                            rawRightPercent = null,
+                            rawRightChargingState = ChargingState.UNKNOWN,
+                            rawRightUpdatedAt = 0L,
+                            casePercent = null,
+                            caseChargingState = ChargingState.UNKNOWN,
+                            caseUpdatedAt = 0L,
+                            lastSyncedAt = 0L,
+                            detectedMacAddress = "",
+                            identityMatchType = "",
+                            lastRssi = null,
+                            lastServicePayloadHex = "",
+                            lastRawAdvertisementHex = "",
+                            caseHistory = emptyList(),
+                            lastRefreshStatus = RefreshOutcomeStatus.NONE,
+                            lastRefreshMessage = "",
+                            lastRefreshAt = 0L
+                        )
+                    } else {
+                        current.copy(
+                            onboardingCompleted = true,
+                            targetMacAddress = normalized,
+                            deviceName = resolvedName,
+                            identityMatchType = if (matchesDetected) {
+                                NoiseBleDecoder.IdentityMatchType.CONFIGURED_MAC.name
+                            } else {
+                                current.identityMatchType
+                            }
+                        )
+                    }
+                }
+                if (clearedOldData) {
+                    _liveSessionMarkers.value = LiveSessionMarkers()
+                }
+                return true
+            } finally {
+                commitInProgress.value = false
+            }
+        }
+    }
+
+    /**
      * Updates the configured target earbuds MAC. If switching to a different MAC address than the
      * last detected device, clears stale telemetry so values are never misattributed.
      */

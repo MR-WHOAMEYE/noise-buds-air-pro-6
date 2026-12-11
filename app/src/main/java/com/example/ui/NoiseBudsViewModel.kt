@@ -29,6 +29,9 @@ data class NoiseBudsUiState(
     val persisted: PersistedBudsState = PersistedBudsState(),
     val scanState: BleScanState = BleScanState.Idle,
     val discoveredDevices: List<DiscoveredNoiseDevice> = emptyList(),
+    val selectedDiscoveryMac: String? = null,
+    val isConnectingDevice: Boolean = false,
+    val connectErrorMessage: String? = null,
     val diagnostics: BleDiagnosticsSnapshot = BleDiagnosticsSnapshot(),
     val hasBlePermissions: Boolean = false,
     val isBluetoothEnabled: Boolean = false,
@@ -106,6 +109,11 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
     private val repository = BatteryRepository.getInstance(appContext)
     private val scannerManager = NoiseBleScannerManager.getInstance(appContext)
     private val diagnosticsTracker = BleDiagnosticsTracker.shared
+    private val discoveryController = DeviceDiscoveryController(
+        scanner = scannerManager,
+        repository = repository,
+        onRefreshWidgets = { WidgetUpdater.refreshAll(appContext) }
+    )
 
     private val _hasBlePermissions = MutableStateFlow(scannerManager.hasBleScanPermissions())
     private val _isBluetoothEnabled = MutableStateFlow(scannerManager.isBluetoothEnabled())
@@ -122,13 +130,27 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
         SystemFlags(perms, btOn, now)
     }
 
+    private val discoverySelectionFlow = combine(
+        scannerManager.discoveredDevices,
+        discoveryController.selectedDiscoveryMac,
+        discoveryController.isConnecting,
+        discoveryController.connectError
+    ) { devices, selectedMac, isConnecting, connectError ->
+        DiscoverySelectionSnapshot(
+            devices = devices,
+            selectedMac = selectedMac,
+            isConnecting = isConnecting,
+            connectError = connectError
+        )
+    }
+
     val uiState: StateFlow<NoiseBudsUiState> = combine(
         repository.stateFlow,
         scannerManager.scanState,
-        scannerManager.discoveredDevices,
+        discoverySelectionFlow,
         diagnosticsTracker.snapshot,
         systemStatusFlow
-    ) { persisted, scan, discovered, diag, sys ->
+    ) { persisted, scan, discoverySnap, diag, sys ->
         val evaluationNow = NoiseBudsUiState.resolveEvaluationTimeMillis(
             clockMillis = sys.nowMillis,
             currentWallTimeMillis = System.currentTimeMillis(),
@@ -154,7 +176,10 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
         NoiseBudsUiState(
             persisted = persisted,
             scanState = scan,
-            discoveredDevices = discovered,
+            discoveredDevices = discoverySnap.devices,
+            selectedDiscoveryMac = discoverySnap.selectedMac,
+            isConnectingDevice = discoverySnap.isConnecting,
+            connectErrorMessage = discoverySnap.connectError,
             diagnostics = diag,
             hasBlePermissions = sys.hasPermissions,
             isBluetoothEnabled = sys.btEnabled,
@@ -201,28 +226,45 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
         )
     }
 
-    fun startDiscoveryScan(durationSeconds: Int? = null) {
+    fun enterDiscovery() {
         refreshSystemStatus()
-        scannerManager.startScanBurst(
-            durationSeconds = durationSeconds,
-            discoveryMode = true,
-            caller = ScanCaller.DISCOVERY,
-            replaceExisting = true
+        discoveryController.enterDiscovery(
+            hasBlePermissions = _hasBlePermissions.value,
+            isBluetoothEnabled = _isBluetoothEnabled.value
         )
+    }
+
+    fun syncDiscoveryConditions() {
+        refreshSystemStatus()
+        discoveryController.syncSystemConditions(
+            hasBlePermissions = _hasBlePermissions.value,
+            isBluetoothEnabled = _isBluetoothEnabled.value
+        )
+    }
+
+    fun rescanDiscovery() {
+        refreshSystemStatus()
+        discoveryController.rescan(
+            hasBlePermissions = _hasBlePermissions.value,
+            isBluetoothEnabled = _isBluetoothEnabled.value
+        )
+    }
+
+    fun exitDiscovery() {
+        discoveryController.exitDiscovery()
+    }
+
+    fun selectDiscoveredDevice(macAddress: String): Boolean =
+        discoveryController.selectDevice(macAddress)
+
+    fun connectSelectedDevice(onPersistedNavigate: () -> Unit) {
+        viewModelScope.launch {
+            discoveryController.connectSelectedDevice(onPersistedNavigate)
+        }
     }
 
     fun stopScan() {
         scannerManager.stopScan()
-    }
-
-    fun completeOnboarding(selectedMac: String? = null) {
-        viewModelScope.launch {
-            if (!selectedMac.isNullOrBlank() && NoiseBleDecoder.isValidMacAddress(selectedMac)) {
-                repository.setTargetMacAddress(selectedMac)
-            }
-            repository.setOnboardingCompleted(true)
-            WidgetUpdater.refreshAll(appContext)
-        }
     }
 
     fun updateTargetMacAddress(mac: String): Boolean {
@@ -295,5 +337,12 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
         val hasPermissions: Boolean,
         val btEnabled: Boolean,
         val nowMillis: Long
+    )
+
+    private data class DiscoverySelectionSnapshot(
+        val devices: List<DiscoveredNoiseDevice>,
+        val selectedMac: String?,
+        val isConnecting: Boolean,
+        val connectError: String?
     )
 }

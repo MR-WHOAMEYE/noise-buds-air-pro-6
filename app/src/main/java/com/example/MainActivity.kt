@@ -261,11 +261,21 @@ fun NoiseBudsApp(
             composable(NoiseRoutes.DISCOVERY) {
                 DeviceDiscoveryScreen(
                     uiState = uiState,
-                    onStartScan = { viewModel.startDiscoveryScan() },
-                    onConnectDevice = { selectedMac ->
-                        viewModel.completeOnboarding(selectedMac)
-                        navController.navigate(NoiseRoutes.HOME) {
-                            popUpTo(0) { inclusive = true }
+                    permissionDeniedOnce = permissionDeniedOnce,
+                    onEnterDiscovery = { viewModel.enterDiscovery() },
+                    onSyncDiscoveryConditions = { viewModel.syncDiscoveryConditions() },
+                    onRescan = { viewModel.rescanDiscovery() },
+                    onExitDiscovery = { viewModel.exitDiscovery() },
+                    onSelectDevice = { mac -> viewModel.selectDiscoveredDevice(mac) },
+                    onRequestPermissions = {
+                        permissionLauncher.launch(viewModel.requiredRuntimePermissions())
+                    },
+                    onConnectSelectedDevice = {
+                        viewModel.connectSelectedDevice {
+                            navController.navigate(NoiseRoutes.HOME) {
+                                popUpTo(navController.graph.id) { inclusive = true }
+                                launchSingleTop = true
+                            }
                         }
                     }
                 )

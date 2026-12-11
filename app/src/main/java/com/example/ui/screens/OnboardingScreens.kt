@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.bluetooth.BluetoothAdapter
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -41,8 +42,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.BluetoothDisabled
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -50,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,13 +62,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -75,14 +80,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
-import com.example.ble.DiscoveredNoiseDevice
-import com.example.ble.NoiseBleDecoder
+import com.example.ui.DiscoveryUiState
 import com.example.ui.NoiseBudsUiState
 import com.example.ui.components.NoiseHaptics
 import com.example.ui.components.NoisePrimaryButton
 import com.example.ui.components.ParallaxHardwareRender
 import com.example.ui.components.StatusPillBadge
+import com.example.ui.components.formatCompactSyncTime
 import com.example.ui.theme.MonoSmallStyle
 import com.example.ui.theme.NoiseColors
 import kotlinx.coroutines.delay
@@ -504,29 +512,89 @@ fun BluetoothPermissionsScreen(
 
 /**
  * SCREEN 04 — DEVICE DISCOVERY
- * Noise Air Buds Pro 6 hardware render, subtle circular monochrome radar animation,
- * discovered device card, and CONNECT DEVICE primary CTA.
+ * Real-time passive BLE discovery screen with three distinct states:
+ * - Searching (animated monochrome radar, zero fake/pre-filled device cards, Connect disabled)
+ * - Devices Found (actual BLE name, MAC, RSSI, last-seen, selection highlight, Connect enabled only on valid selection)
+ * - Bluetooth Unavailable / Permission Denied / Scan Error (actionable guidance, Connect disabled)
  */
 @Composable
 fun DeviceDiscoveryScreen(
     uiState: NoiseBudsUiState,
-    onStartScan: () -> Unit,
-    onConnectDevice: (String) -> Unit
+    permissionDeniedOnce: Boolean,
+    onEnterDiscovery: () -> Unit,
+    onSyncDiscoveryConditions: () -> Unit,
+    onRescan: () -> Unit,
+    onExitDiscovery: () -> Unit,
+    onSelectDevice: (String) -> Boolean,
+    onRequestPermissions: () -> Unit,
+    onConnectSelectedDevice: () -> Unit
 ) {
     val scrollState = rememberScrollState()
+    val context = LocalContext.current
     val view = LocalView.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
-    // Trigger an initial passive BLE scan burst on entering Discovery if permissions are granted
-    LaunchedEffect(uiState.hasBlePermissions, uiState.isBluetoothEnabled) {
-        if (uiState.hasBlePermissions && uiState.isBluetoothEnabled) {
-            onStartScan()
+    // Enter fresh discovery when mounted, pause on ON_STOP, resume on ON_START, and ALWAYS stop on exit
+    DisposableEffect(lifecycleOwner) {
+        onEnterDiscovery()
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> onSyncDiscoveryConditions()
+                Lifecycle.Event.ON_STOP -> onExitDiscovery()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            onExitDiscovery()
         }
     }
 
-    val liveCandidate: DiscoveredNoiseDevice? = uiState.discoveredDevices.firstOrNull()
-    val displayName = liveCandidate?.name ?: NoiseBleDecoder.DEFAULT_DEVICE_NAME
-    val displayMac = liveCandidate?.macAddress ?: uiState.persisted.targetMacAddress
-    var selectedMac by remember(displayMac) { mutableStateOf(displayMac) }
+    // React dynamically when runtime permissions or Bluetooth state change while on this screen
+    LaunchedEffect(uiState.hasBlePermissions, uiState.isBluetoothEnabled) {
+        onSyncDiscoveryConditions()
+    }
+
+    val discoveryState = remember(
+        uiState.hasBlePermissions,
+        uiState.isBluetoothEnabled,
+        permissionDeniedOnce,
+        uiState.scanState,
+        uiState.discoveredDevices,
+        uiState.selectedDiscoveryMac,
+        uiState.isConnectingDevice,
+        uiState.connectErrorMessage
+    ) {
+        DiscoveryUiState.resolve(
+            hasBlePermissions = uiState.hasBlePermissions,
+            isBluetoothEnabled = uiState.isBluetoothEnabled,
+            permissionDeniedOnce = permissionDeniedOnce,
+            scanState = uiState.scanState,
+            discoveredDevices = uiState.discoveredDevices,
+            selectedDiscoveryMac = uiState.selectedDiscoveryMac,
+            isConnecting = uiState.isConnectingDevice,
+            connectErrorMessage = uiState.connectErrorMessage
+        )
+    }
+
+    val showRadarPulse = when (discoveryState) {
+        is DiscoveryUiState.Searching -> discoveryState.isScanning
+        is DiscoveryUiState.DevicesFound -> discoveryState.isScanning
+        else -> false
+    }
+
+    val pillLabel = when (discoveryState) {
+        is DiscoveryUiState.PermissionDenied -> stringResource(R.string.status_permission_needed)
+        DiscoveryUiState.BluetoothDisabled -> stringResource(R.string.status_bluetooth_off)
+        is DiscoveryUiState.ScanError -> "Scan Error"
+        is DiscoveryUiState.Searching -> if (discoveryState.isScanning) {
+            stringResource(R.string.discovery_status_scanning)
+        } else {
+            "Waiting"
+        }
+        is DiscoveryUiState.DevicesFound -> "${discoveryState.devices.size} Found"
+    }
 
     val infiniteTransition = rememberInfiniteTransition(label = "radar_scan")
     val radarPhase by infiniteTransition.animateFloat(
@@ -565,13 +633,9 @@ fun DeviceDiscoveryScreen(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 StatusPillBadge(
-                    label = if (uiState.isScanning) {
-                        stringResource(R.string.status_scanning)
-                    } else {
-                        stringResource(R.string.discovery_status_available)
-                    },
-                    isActive = liveCandidate != null,
-                    isPulsing = uiState.isScanning
+                    label = pillLabel,
+                    isActive = discoveryState is DiscoveryUiState.DevicesFound,
+                    isPulsing = showRadarPulse
                 )
             }
 
@@ -590,12 +654,11 @@ fun DeviceDiscoveryScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(250.dp),
+                    .height(240.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Canvas(modifier = Modifier.size(250.dp)) {
+                Canvas(modifier = Modifier.size(240.dp)) {
                     val maxRadius = size.minDimension * 0.49f
-                    // Static calibration rings
                     listOf(0.45f, 0.72f, 0.96f).forEach { fraction ->
                         drawCircle(
                             color = NoiseColors.OutlineVariant.copy(alpha = 0.7f),
@@ -603,8 +666,7 @@ fun DeviceDiscoveryScreen(
                             style = Stroke(width = 1.dp.toPx())
                         )
                     }
-                    // Expanding monochrome radar wave pulses
-                    if (uiState.isScanning) {
+                    if (showRadarPulse) {
                         listOf(0f, 0.5f).forEach { offset ->
                             val p = (radarPhase + offset) % 1f
                             drawCircle(
@@ -620,59 +682,156 @@ fun DeviceDiscoveryScreen(
                     drawableRes = R.drawable.img_case_open,
                     contentDescription = "Noise Air Buds Pro 6 product render",
                     scrollOffsetPx = { scrollState.value.toFloat() },
-                    imageHeight = 165.dp,
+                    imageHeight = 160.dp,
                     showStudioSpotlight = false
                 )
             }
 
             Spacer(modifier = Modifier.height(20.dp))
 
-            // Primary discovered/configured Noise Air Buds Pro 6 device card
-            DiscoveredDeviceCard(
-                name = displayName,
-                macAddress = displayMac,
-                statusText = when {
-                    liveCandidate != null -> "Available · ${liveCandidate.rssi} dBm"
-                    uiState.isScanning -> stringResource(R.string.discovery_status_scanning)
-                    else -> stringResource(R.string.discovery_status_available)
-                },
-                isSelected = selectedMac.equals(displayMac, ignoreCase = true),
-                onClick = {
-                    NoiseHaptics.tap(view)
-                    selectedMac = displayMac
+            // Distinct Discovery State Panel (never fabricates a fake or saved device)
+            when (discoveryState) {
+                is DiscoveryUiState.PermissionDenied -> {
+                    DiscoveryUnavailableCard(
+                        icon = Icons.Rounded.BluetoothDisabled,
+                        title = stringResource(R.string.discovery_perm_title),
+                        description = if (discoveryState.deniedOnce) {
+                            stringResource(R.string.discovery_perm_denied_desc)
+                        } else {
+                            stringResource(R.string.discovery_perm_desc)
+                        },
+                        actionLabel = if (discoveryState.deniedOnce) {
+                            stringResource(R.string.permissions_open_settings)
+                        } else {
+                            stringResource(R.string.permissions_cta)
+                        },
+                        onActionClick = {
+                            if (discoveryState.deniedOnce) {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.fromParts("package", context.packageName, null)
+                                        )
+                                    )
+                                }
+                            } else {
+                                onRequestPermissions()
+                            }
+                        },
+                        testTagName = "discovery_permission_denied_card"
+                    )
                 }
-            )
 
-            // Additional discovered devices if any other 0x4351 packet appears
-            uiState.discoveredDevices.drop(1).forEach { extra ->
-                Spacer(modifier = Modifier.height(10.dp))
-                DiscoveredDeviceCard(
-                    name = extra.name,
-                    macAddress = extra.macAddress,
-                    statusText = "Available · ${extra.rssi} dBm",
-                    isSelected = selectedMac.equals(extra.macAddress, ignoreCase = true),
-                    onClick = {
-                        NoiseHaptics.tap(view)
-                        selectedMac = extra.macAddress
+                DiscoveryUiState.BluetoothDisabled -> {
+                    DiscoveryUnavailableCard(
+                        icon = Icons.Rounded.BluetoothDisabled,
+                        title = stringResource(R.string.discovery_bt_off_title),
+                        description = stringResource(R.string.discovery_bt_off_desc),
+                        actionLabel = stringResource(R.string.discovery_bt_off_cta),
+                        onActionClick = {
+                            runCatching {
+                                context.startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                            }
+                        },
+                        testTagName = "discovery_bluetooth_off_card"
+                    )
+                }
+
+                is DiscoveryUiState.ScanError -> {
+                    DiscoveryUnavailableCard(
+                        icon = Icons.Rounded.ErrorOutline,
+                        title = stringResource(R.string.discovery_scan_error_title),
+                        description = discoveryState.message,
+                        actionLabel = stringResource(R.string.discovery_rescan),
+                        onActionClick = onRescan,
+                        testTagName = "discovery_scan_error_card"
+                    )
+                }
+
+                is DiscoveryUiState.Searching -> {
+                    DiscoverySearchingCard(
+                        title = stringResource(R.string.discovery_status_searching),
+                        subtitle = stringResource(R.string.discovery_searching_hint),
+                        isScanning = discoveryState.isScanning
+                    )
+                }
+
+                is DiscoveryUiState.DevicesFound -> {
+                    Text(
+                        text = stringResource(R.string.discovery_select_prompt),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp)
+                    )
+
+                    discoveryState.devices.forEachIndexed { index, device ->
+                        if (index > 0) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                        }
+                        val effectiveNow = maxOf(uiState.nowMillis, device.lastSeenMillis)
+                        val seenText = formatCompactSyncTime(device.lastSeenMillis, effectiveNow)
+                        DiscoveredDeviceCard(
+                            name = device.name,
+                            macAddress = device.macAddress,
+                            statusText = "${stringResource(R.string.discovery_status_available)} · ${device.rssi} dBm · $seenText",
+                            isSelected = discoveryState.selectedMac.equals(device.macAddress, ignoreCase = true),
+                            onClick = {
+                                NoiseHaptics.tap(view)
+                                onSelectDevice(device.macAddress)
+                            },
+                            testTagName = "discovered_device_card_${device.macAddress}"
+                        )
                     }
-                )
+
+                    val inlineNotice = discoveryState.connectErrorMessage ?: discoveryState.scanErrorBanner
+                    if (!inlineNotice.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("discovery_inline_error_banner"),
+                            shape = RoundedCornerShape(12.dp),
+                            color = NoiseColors.SurfaceContainer,
+                            border = BorderStroke(1.dp, NoiseColors.Outline)
+                        ) {
+                            Text(
+                                text = inlineNotice,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
+                }
             }
 
-            Spacer(modifier = Modifier.height(28.dp))
+            Spacer(modifier = Modifier.height(24.dp))
 
+            val isConnecting = (discoveryState as? DiscoveryUiState.DevicesFound)?.isConnecting == true
             NoisePrimaryButton(
-                text = stringResource(R.string.discovery_cta),
-                onClick = { onConnectDevice(selectedMac) },
+                text = if (isConnecting) {
+                    stringResource(R.string.discovery_cta_saving)
+                } else {
+                    stringResource(R.string.discovery_cta)
+                },
+                onClick = onConnectSelectedDevice,
+                enabled = discoveryState.canSubmitConnect,
+                isLoading = isConnecting,
                 testTagName = "connect_device_button"
             )
 
             Spacer(modifier = Modifier.height(10.dp))
 
+            val canRescan = uiState.hasBlePermissions && uiState.isBluetoothEnabled && !isConnecting
             TextButton(
                 onClick = {
                     NoiseHaptics.tap(view)
-                    onStartScan()
+                    onRescan()
                 },
+                enabled = canRescan,
                 modifier = Modifier
                     .fillMaxWidth()
                     .minimumInteractiveComponentSize()
@@ -681,14 +840,136 @@ fun DeviceDiscoveryScreen(
                 Icon(
                     imageVector = Icons.Rounded.Refresh,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = if (canRescan) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                    },
                     modifier = Modifier.size(16.dp)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = stringResource(R.string.discovery_rescan),
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (canRescan) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiscoverySearchingCard(
+    title: String,
+    subtitle: String,
+    isScanning: Boolean
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("discovery_searching_card"),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            if (isScanning) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(22.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+}
+
+@Composable
+private fun DiscoveryUnavailableCard(
+    icon: ImageVector,
+    title: String,
+    description: String,
+    actionLabel: String,
+    onActionClick: () -> Unit,
+    testTagName: String
+) {
+    val view = LocalView.current
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(testTagName),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = title,
+                tint = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.size(26.dp)
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(NoiseColors.SurfaceContainerHigh)
+                    .border(1.dp, NoiseColors.Outline, RoundedCornerShape(10.dp))
+                    .clickable {
+                        NoiseHaptics.confirm(view)
+                        onActionClick()
+                    }
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .testTag("${testTagName}_action"),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = actionLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface
                 )
             }
         }
@@ -701,16 +982,17 @@ private fun DiscoveredDeviceCard(
     macAddress: String,
     statusText: String,
     isSelected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    testTagName: String = "discovered_device_card"
 ) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onClick)
-            .testTag("discovered_device_card"),
+            .testTag(testTagName),
         shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
+        color = if (isSelected) NoiseColors.SurfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(
             width = if (isSelected) 1.5.dp else 1.dp,
             color = if (isSelected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline
@@ -742,6 +1024,8 @@ private fun DiscoveredDeviceCard(
                     color = MaterialTheme.colorScheme.onSurface
                 )
             }
+
+            Spacer(modifier = Modifier.width(12.dp))
 
             Box(
                 modifier = Modifier

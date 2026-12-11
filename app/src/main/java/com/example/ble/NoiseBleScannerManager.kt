@@ -17,18 +17,25 @@ import androidx.core.content.ContextCompat
 import com.example.ble.NoiseBleDecoder.toHexString
 import com.example.data.BatteryRepository
 import com.example.data.RefreshOutcomeStatus
+import com.example.ui.DiscoveryScannerGateway
 import com.example.widget.WidgetUpdater
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class DiscoveredNoiseDevice(
     val name: String,
@@ -76,7 +83,7 @@ sealed interface ScanBurstOutcome {
  * - Uses [BleScanCoordinator] (Mutex + sessionId) to guarantee at most one active BLE scan across
  *   Dashboard, Widget, Discovery, Foreground Service, and Auto-Scan Receiver.
  */
-class NoiseBleScannerManager private constructor(context: Context) {
+class NoiseBleScannerManager private constructor(context: Context) : DiscoveryScannerGateway {
 
     private val appContext = context.applicationContext
     private val repository = BatteryRepository.getInstance(appContext)
@@ -85,12 +92,18 @@ class NoiseBleScannerManager private constructor(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _scanState = MutableStateFlow<BleScanState>(BleScanState.Idle)
-    val scanState: StateFlow<BleScanState> = _scanState.asStateFlow()
+    override val scanState: StateFlow<BleScanState> = _scanState.asStateFlow()
 
     private val _discoveredDevices = MutableStateFlow<List<DiscoveredNoiseDevice>>(emptyList())
-    val discoveredDevices: StateFlow<List<DiscoveredNoiseDevice>> = _discoveredDevices.asStateFlow()
+    override val discoveredDevices: StateFlow<List<DiscoveredNoiseDevice>> = _discoveredDevices.asStateFlow()
 
     private val freshPacketReceivedInBurst = AtomicBoolean(false)
+
+    // Controlled continuous discovery loop coordination (single active discovery session)
+    private val discoveryLoopMutex = Mutex()
+    private var discoveryLoopJob: Job? = null
+    private val discoveryGeneration = AtomicLong(0L)
+    private val lastDiscoveryStartAtMs = AtomicLong(0L)
 
     fun hasBleScanPermissions(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -530,8 +543,246 @@ class NoiseBleScannerManager private constructor(context: Context) {
         }
     }
 
-    fun stopScan(callerFilter: ScanCaller? = null) {
+    /**
+     * Starts or maintains a controlled continuous BLE discovery session while the Find My Device
+     * screen is active. Runs 25-second low-latency windows separated by a 3-second cooldown so
+     * Android's 5-starts-per-30s scan throttle and 30-minute uninterrupted scan downgrade are
+     * never triggered, while continuously refreshing RSSI and last-seen values.
+     *
+     * Calling with [forceRestart] = false when a discovery session is already active is a safe no-op
+     * and never creates duplicate callbacks.
+     */
+    @SuppressLint("MissingPermission")
+    override fun startDiscoverySession(clearPrevious: Boolean, forceRestart: Boolean) {
+        if (!hasBleScanPermissions()) {
+            stopDiscoverySession()
+            _scanState.value = BleScanState.PermissionMissing
+            diagnostics.failScanStart("Bluetooth scan permission missing")
+            return
+        }
+
+        val bluetoothManager =
+            appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter: BluetoothAdapter? = bluetoothManager?.adapter
+        if (adapter == null || !adapter.isEnabled) {
+            stopDiscoverySession()
+            _scanState.value = BleScanState.BluetoothDisabled
+            diagnostics.failScanStart("Bluetooth adapter is disabled")
+            return
+        }
+
+        if (adapter.bluetoothLeScanner == null) {
+            stopDiscoverySession()
+            val msg = "BLE scanner unavailable on this device."
+            _scanState.value = BleScanState.Error(msg)
+            diagnostics.failScanStart(msg)
+            return
+        }
+
         scope.launch {
+            discoveryLoopMutex.withLock {
+                val alreadyRunning = discoveryLoopJob?.isActive == true
+                if (alreadyRunning && !forceRestart) {
+                    return@withLock
+                }
+
+                val generation = discoveryGeneration.incrementAndGet()
+                discoveryLoopJob?.cancel()
+                discoveryLoopJob = null
+                coordinator.stopActiveSession("Restarting discovery session") { it == ScanCaller.DISCOVERY }
+
+                if (clearPrevious) {
+                    _discoveredDevices.value = emptyList()
+                }
+
+                discoveryLoopJob = scope.launch {
+                    runContinuousDiscoveryLoop(generation)
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun runContinuousDiscoveryLoop(generation: Long) {
+        while (scope.isActive && discoveryGeneration.get() == generation) {
+            if (!hasBleScanPermissions()) {
+                _scanState.value = BleScanState.PermissionMissing
+                diagnostics.failScanStart("Bluetooth scan permission missing")
+                return
+            }
+
+            val bluetoothManager =
+                appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter = bluetoothManager?.adapter
+            if (adapter == null || !adapter.isEnabled) {
+                _scanState.value = BleScanState.BluetoothDisabled
+                diagnostics.failScanStart("Bluetooth adapter is disabled")
+                return
+            }
+
+            val scanner = adapter.bluetoothLeScanner
+            if (scanner == null) {
+                val msg = "BLE scanner unavailable on this device."
+                _scanState.value = BleScanState.Error(msg)
+                diagnostics.failScanStart(msg)
+                return
+            }
+
+            // Mild spacing guard so rapid manual Rescan taps never trip Android's scan throttle
+            val elapsedSinceLastStart = System.currentTimeMillis() - lastDiscoveryStartAtMs.get()
+            if (elapsedSinceLastStart in 0L until MIN_RESCAN_INTERVAL_MS) {
+                delay(MIN_RESCAN_INTERVAL_MS - elapsedSinceLastStart)
+            }
+            if (discoveryGeneration.get() != generation) return
+
+            val filters = buildServiceUuidScanFilters()
+            val settings = ScanSettings.Builder()
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .setReportDelay(0L)
+                .build()
+
+            val windowFailed = AtomicBoolean(false)
+            var startedSessionId = 0L
+
+            val beginResult = coordinator.beginSession(
+                caller = ScanCaller.DISCOVERY,
+                mode = BleScanMode.DISCOVERY,
+                replaceExisting = true
+            ) { sessionId ->
+                startedSessionId = sessionId
+                diagnostics.beginScanSession(
+                    modeLabel = "${ScanCaller.DISCOVERY.label} (${BleScanMode.DISCOVERY.name})",
+                    filterSummary = "Service UUID 0x4351"
+                )
+
+                val callback = object : ScanCallback() {
+                    override fun onScanResult(callbackType: Int, result: ScanResult) {
+                        if (!coordinator.isSessionActive(sessionId)) return
+                        handleScanResult(
+                            sessionId = sessionId,
+                            result = result,
+                            savedMac = "",
+                            mode = BleScanMode.DISCOVERY,
+                            onFreshPacketPersisted = null
+                        )
+                    }
+
+                    override fun onBatchScanResults(results: MutableList<ScanResult>) {
+                        if (!coordinator.isSessionActive(sessionId)) return
+                        results.forEach {
+                            if (!coordinator.isSessionActive(sessionId)) return@forEach
+                            handleScanResult(
+                                sessionId = sessionId,
+                                result = it,
+                                savedMac = "",
+                                mode = BleScanMode.DISCOVERY,
+                                onFreshPacketPersisted = null
+                            )
+                        }
+                    }
+
+                    override fun onScanFailed(errorCode: Int) {
+                        if (!coordinator.isSessionActive(sessionId)) return
+                        windowFailed.set(true)
+                        val msg = formatScanErrorMessage(errorCode)
+                        diagnostics.failScanStart(msg)
+                        _scanState.value = BleScanState.Error(msg)
+                        scope.launch {
+                            coordinator.stopSessionIfMatches(sessionId, msg)
+                        }
+                    }
+                }
+
+                scanner.startScan(filters, settings, callback)
+                PlatformScanHandle {
+                    safeStopPlatformScan(scanner, callback)
+                }
+            }
+
+            when (beginResult) {
+                is BleScanCoordinator.BeginResult.FailedToStart -> {
+                    val err = beginResult.error
+                    val msg = if (err is SecurityException) {
+                        _scanState.value = BleScanState.PermissionMissing
+                        "Missing Bluetooth scan permission"
+                    } else {
+                        val text = err.message ?: "Unable to start BLE discovery scan"
+                        _scanState.value = BleScanState.Error(text)
+                        text
+                    }
+                    diagnostics.failScanStart(msg)
+                    return
+                }
+                is BleScanCoordinator.BeginResult.CoalescedWithActive -> return
+                is BleScanCoordinator.BeginResult.Started -> Unit
+            }
+
+            lastDiscoveryStartAtMs.set(System.currentTimeMillis())
+            val activeSessionId = startedSessionId
+            var displacedByAnotherCaller = false
+
+            try {
+                for (remaining in DISCOVERY_WINDOW_SECONDS downTo 1) {
+                    if (discoveryGeneration.get() != generation || windowFailed.get()) {
+                        break
+                    }
+                    if (!coordinator.isSessionActive(activeSessionId)) {
+                        displacedByAnotherCaller = true
+                        break
+                    }
+                    _scanState.value = BleScanState.Scanning(
+                        remainingSeconds = remaining,
+                        mode = BleScanMode.DISCOVERY
+                    )
+                    delay(1000L)
+                }
+            } finally {
+                coordinator.stopSessionIfMatches(activeSessionId, "Discovery scan window ended")
+            }
+
+            // Stop immediately on error, replacement by Dashboard/Widget, or screen exit (no infinite loop)
+            if (windowFailed.get() || displacedByAnotherCaller || discoveryGeneration.get() != generation) {
+                return
+            }
+
+            // Controlled cooldown pause between windows to respect Android BLE scan rate limits
+            delay(DISCOVERY_COOLDOWN_MS)
+        }
+    }
+
+    override fun stopDiscoverySession() {
+        discoveryGeneration.incrementAndGet()
+        scope.launch {
+            discoveryLoopMutex.withLock {
+                discoveryLoopJob?.cancel()
+                discoveryLoopJob = null
+            }
+            val stopped = coordinator.stopActiveSession(
+                reason = "Discovery session stopped",
+                predicate = { caller -> caller == ScanCaller.DISCOVERY }
+            )
+            val currentScan = _scanState.value
+            if (stopped || (currentScan is BleScanState.Scanning && currentScan.mode == BleScanMode.DISCOVERY)) {
+                _scanState.value = BleScanState.Idle
+            }
+        }
+    }
+
+    override fun clearDiscoveredDevices() {
+        _discoveredDevices.value = emptyList()
+    }
+
+    fun stopScan(callerFilter: ScanCaller? = null) {
+        if (callerFilter == null || callerFilter == ScanCaller.DISCOVERY) {
+            discoveryGeneration.incrementAndGet()
+        }
+        scope.launch {
+            if (callerFilter == null || callerFilter == ScanCaller.DISCOVERY) {
+                discoveryLoopMutex.withLock {
+                    discoveryLoopJob?.cancel()
+                    discoveryLoopJob = null
+                }
+            }
             val stopped = coordinator.stopActiveSession(
                 reason = callerFilter?.let { "Stopped by ${it.label}" } ?: "Explicit stop",
                 predicate = callerFilter?.let { target -> { caller -> caller == target } }
@@ -543,8 +794,13 @@ class NoiseBleScannerManager private constructor(context: Context) {
     }
 
     fun stopUiScans() {
+        discoveryGeneration.incrementAndGet()
         val uiCallers = setOf(ScanCaller.DASHBOARD, ScanCaller.DISCOVERY, ScanCaller.INSPECTOR)
         scope.launch {
+            discoveryLoopMutex.withLock {
+                discoveryLoopJob?.cancel()
+                discoveryLoopJob = null
+            }
             val stopped = coordinator.stopActiveSession(
                 reason = "UI lifecycle cleared",
                 predicate = { caller -> caller in uiCallers }
@@ -629,10 +885,14 @@ class NoiseBleScannerManager private constructor(context: Context) {
         }
 
         if (mode == BleScanMode.DISCOVERY) {
-            if (acceptedPacket != null && mac.isNotBlank()) {
+            val isCompatibleNoiseDevice = (acceptedPacket != null || headerResult?.isValid == true) &&
+                NoiseBleDecoder.isValidMacAddress(mac)
+            if (isCompatibleNoiseDevice) {
+                val actualName = advName?.trim()?.takeIf { it.isNotBlank() }
+                    ?: acceptedPacket?.parsedDeviceName?.trim()?.takeIf { it.isNotBlank() }
+                    ?: FALLBACK_UNNAMED_DEVICE_LABEL
                 val discovered = DiscoveredNoiseDevice(
-                    name = acceptedPacket.parsedDeviceName?.takeIf { it.isNotBlank() }
-                        ?: NoiseBleDecoder.DEFAULT_DEVICE_NAME,
+                    name = actualName,
                     macAddress = mac,
                     rssi = result.rssi,
                     lastSeenMillis = now,
@@ -677,20 +937,6 @@ class NoiseBleScannerManager private constructor(context: Context) {
         if (acceptedPacket == null) return
         if (identityResult !is NoiseBleDecoder.IdentityValidationResult.Accepted) return
 
-        // Valid 0x4351 device also gets surfaced in discovery candidate list
-        if (mac.isNotBlank()) {
-            updateDiscoveredList(
-                DiscoveredNoiseDevice(
-                    name = acceptedPacket.parsedDeviceName?.takeIf { it.isNotBlank() }
-                        ?: NoiseBleDecoder.DEFAULT_DEVICE_NAME,
-                    macAddress = mac,
-                    rssi = result.rssi,
-                    lastSeenMillis = now,
-                    decodedPacket = acceptedPacket
-                )
-            )
-        }
-
         scope.launch {
             val saved = repository.saveDecodedPacket(
                 packet = acceptedPacket,
@@ -729,16 +975,31 @@ class NoiseBleScannerManager private constructor(context: Context) {
     }
 
     private fun updateDiscoveredList(discovered: DiscoveredNoiseDevice) {
-        val currentList = _discoveredDevices.value.toMutableList()
-        val existingIdx = currentList.indexOfFirst {
-            it.macAddress.equals(discovered.macAddress, ignoreCase = true)
+        _discoveredDevices.update { currentList ->
+            val updated = currentList.toMutableList()
+            val existingIdx = updated.indexOfFirst {
+                it.macAddress.equals(discovered.macAddress, ignoreCase = true)
+            }
+            if (existingIdx >= 0) {
+                val previous = updated[existingIdx]
+                // Preserve a real Bluetooth name if a subsequent advertisement omits AD Local Name
+                val resolvedName = if (
+                    discovered.name == FALLBACK_UNNAMED_DEVICE_LABEL &&
+                    previous.name != FALLBACK_UNNAMED_DEVICE_LABEL
+                ) {
+                    previous.name
+                } else {
+                    discovered.name
+                }
+                updated[existingIdx] = discovered.copy(
+                    name = resolvedName,
+                    decodedPacket = discovered.decodedPacket ?: previous.decodedPacket
+                )
+            } else {
+                updated.add(discovered)
+            }
+            updated
         }
-        if (existingIdx >= 0) {
-            currentList[existingIdx] = discovered
-        } else {
-            currentList.add(0, discovered)
-        }
-        _discoveredDevices.value = currentList
     }
 
     @SuppressLint("MissingPermission")
@@ -751,7 +1012,28 @@ class NoiseBleScannerManager private constructor(context: Context) {
         }
     }
 
+    private fun formatScanErrorMessage(errorCode: Int): String = when (errorCode) {
+        ScanCallback.SCAN_FAILED_ALREADY_STARTED ->
+            "BLE scanner already active (code $errorCode). Tap Rescan to retry."
+        ScanCallback.SCAN_FAILED_APPLICATION_REGISTRATION_FAILED ->
+            "Bluetooth scanner registration failed (code $errorCode). Toggle Bluetooth and retry."
+        ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED ->
+            "BLE scanning is not supported on this device (code $errorCode)."
+        ScanCallback.SCAN_FAILED_INTERNAL_ERROR ->
+            "Internal Bluetooth stack error (code $errorCode). Tap Rescan to retry."
+        ScanCallback.SCAN_FAILED_OUT_OF_HARDWARE_RESOURCES ->
+            "Bluetooth hardware scan resources exhausted (code $errorCode). Tap Rescan to retry."
+        ScanCallback.SCAN_FAILED_SCANNING_TOO_FREQUENTLY ->
+            "Scanning paused briefly by Android rate limits (code $errorCode). Wait a moment and tap Rescan."
+        else -> "BLE scan failed (error code $errorCode). Tap Rescan to retry."
+    }
+
     companion object {
+        private const val DISCOVERY_WINDOW_SECONDS = 25
+        private const val DISCOVERY_COOLDOWN_MS = 3_000L
+        private const val MIN_RESCAN_INTERVAL_MS = 1_500L
+        private const val FALLBACK_UNNAMED_DEVICE_LABEL = "Bluetooth Device (0x4351)"
+
         @Volatile
         private var instance: NoiseBleScannerManager? = null
 

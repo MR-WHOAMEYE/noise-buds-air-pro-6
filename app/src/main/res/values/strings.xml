@@ -20,11 +20,22 @@
 
     <!-- Device Discovery Screen -->
     <string name="discovery_title">Find your device.</string>
-    <string name="discovery_subtitle">Open your charging case lid to broadcast battery telemetry.</string>
+    <string name="discovery_subtitle">Open your charging case lid nearby so its BLE advertisement can be detected.</string>
     <string name="discovery_status_available">Available</string>
-    <string name="discovery_status_scanning">Scanning for 0x4351…</string>
+    <string name="discovery_status_scanning">Scanning</string>
+    <string name="discovery_status_searching">Searching for nearby devices…</string>
+    <string name="discovery_searching_hint">Keep your Noise Air Buds Pro 6 charging case open near your phone. Detected devices appear automatically.</string>
+    <string name="discovery_select_prompt">Tap a detected device below to monitor its battery telemetry.</string>
+    <string name="discovery_bt_off_title">Bluetooth is turned off</string>
+    <string name="discovery_bt_off_desc">Turn on Bluetooth to scan for nearby Noise Air Buds Pro 6 BLE advertisements.</string>
+    <string name="discovery_bt_off_cta">ENABLE BLUETOOTH</string>
+    <string name="discovery_perm_title">Bluetooth permission required</string>
+    <string name="discovery_perm_desc">Grant Nearby Devices / Bluetooth scan permission to discover your earbuds.</string>
+    <string name="discovery_perm_denied_desc">Bluetooth scan permission was denied. Open app settings to enable Nearby Devices access.</string>
+    <string name="discovery_scan_error_title">Unable to scan right now</string>
     <string name="discovery_cta">CONNECT DEVICE</string>
-    <string name="discovery_rescan">SCAN AGAIN</string>
+    <string name="discovery_cta_saving">SAVING DEVICE…</string>
+    <string name="discovery_rescan">RESCAN</string>
 
     <!-- Main Dashboard -->
     <string name="status_connected">Connected</string>
