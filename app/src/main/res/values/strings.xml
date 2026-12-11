@@ -42,6 +42,7 @@
 
     <string name="charge_state_charging">Charging</string>
     <string name="charge_state_not_charging">Not Charging</string>
+    <string name="charge_state_charging_unknown">Charging state unknown</string>
     <string name="charge_state_available">Battery Available</string>
     <string name="charge_state_unknown">Unavailable</string>
     <string name="charge_state_last_detected">Last detected</string>

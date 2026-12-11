@@ -51,6 +51,53 @@ data class NoiseBudsUiState(
 
     val isRecentlySynced: Boolean
         get() = overallFreshness == ReadingFreshness.LIVE
+
+    companion object {
+        /**
+         * Resolves the wall-clock instant used to evaluate freshness during reactive emissions.
+         * Ensures a live BLE packet committed between periodic clock ticks is never compared
+         * against an older cached ticker timestamp (which would yield a negative age and a false
+         * STALE status), while still advancing monotonically for 3-minute expiration checks.
+         */
+        internal fun resolveEvaluationTimeMillis(
+            clockMillis: Long,
+            currentWallTimeMillis: Long,
+            liveSessionSyncedAt: Long
+        ): Long {
+            val sessionFloor = if (liveSessionSyncedAt > 0L) liveSessionSyncedAt else 0L
+            return maxOf(clockMillis, currentWallTimeMillis, sessionFloor)
+        }
+
+        internal fun formatStage10UiSummary(
+            persisted: PersistedBudsState,
+            nowMillis: Long
+        ): Pair<ReadingFreshness, String> {
+            val overall = persisted.overallFreshness(nowMillis, requireLiveSession = true)
+            val leftFreshness = persisted.leftFreshness(nowMillis, requireLiveSession = true)
+            val rightFreshness = persisted.rightFreshness(nowMillis, requireLiveSession = true)
+            val caseFreshness = persisted.caseFreshness(nowMillis, requireLiveSession = true)
+
+            fun formatComponent(
+                percent: Int?,
+                chargingState: NoiseBleDecoder.ChargingState,
+                freshness: ReadingFreshness
+            ): String {
+                val pct = percent?.let { "$it%" } ?: "--"
+                val chargeTag = when (chargingState) {
+                    NoiseBleDecoder.ChargingState.CHARGING -> "+"
+                    NoiseBleDecoder.ChargingState.NOT_CHARGING -> ""
+                    NoiseBleDecoder.ChargingState.UNKNOWN -> ""
+                }
+                return "$pct$chargeTag($freshness)"
+            }
+
+            val detail = "L=${formatComponent(persisted.leftPercent, persisted.leftChargingState, leftFreshness)}, " +
+                "R=${formatComponent(persisted.rightPercent, persisted.rightChargingState, rightFreshness)}, " +
+                "Case=${formatComponent(persisted.casePercent, persisted.caseChargingState, caseFreshness)} · " +
+                "Overall=$overall"
+            return overall to detail
+        }
+    }
 }
 
 class NoiseBudsViewModel(application: Application) : AndroidViewModel(application) {
@@ -82,19 +129,25 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
         diagnosticsTracker.snapshot,
         systemStatusFlow
     ) { persisted, scan, discovered, diag, sys ->
+        val evaluationNow = NoiseBudsUiState.resolveEvaluationTimeMillis(
+            clockMillis = sys.nowMillis,
+            currentWallTimeMillis = System.currentTimeMillis(),
+            liveSessionSyncedAt = persisted.liveSessionSyncedAt
+        )
+
         if (persisted.liveSessionSyncedAt > 0L && persisted.liveSessionSyncedAt != lastReportedUiSyncTs) {
             lastReportedUiSyncTs = persisted.liveSessionSyncedAt
-            val freshness = persisted.overallFreshness(sys.nowMillis, requireLiveSession = true)
-            val uiDetail = "L=${persisted.leftPercent ?: "--"}%, " +
-                "R=${persisted.rightPercent ?: "--"}%, " +
-                "Case=${persisted.casePercent ?: "--"}% ($freshness)"
-            diagnosticsTracker.recordUiStateUpdated(uiDetail, sys.nowMillis)
+            val (freshness, uiDetail) = NoiseBudsUiState.formatStage10UiSummary(
+                persisted = persisted,
+                nowMillis = evaluationNow
+            )
+            diagnosticsTracker.recordUiStateUpdated(uiDetail, evaluationNow)
             BlePipelineLogger.logUiUpdated(
                 leftPercent = persisted.leftPercent,
                 rightPercent = persisted.rightPercent,
                 casePercent = persisted.casePercent,
                 freshness = freshness.name,
-                updatedAtMs = sys.nowMillis
+                updatedAtMs = evaluationNow
             )
         }
 
@@ -105,7 +158,7 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
             diagnostics = diag,
             hasBlePermissions = sys.hasPermissions,
             isBluetoothEnabled = sys.btEnabled,
-            nowMillis = sys.nowMillis
+            nowMillis = evaluationNow
         )
     }.stateIn(
         scope = viewModelScope,

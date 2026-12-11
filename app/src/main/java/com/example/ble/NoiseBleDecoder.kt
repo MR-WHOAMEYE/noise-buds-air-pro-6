@@ -3,20 +3,27 @@ package com.example.ble
 /**
  * Pure-Kotlin, unit-testable BLE protocol decoder for Noise Air Buds Pro 6 (Service UUID 0x4351).
  *
- * Confirmed Protocol Specification:
+ * Observed Protocol Specification (based on real device captures):
  * - 16-bit Service Data UUID: 0x4351 (00004351-0000-1000-8000-00805F9B34FB)
  * - 15-byte Service Data payload:
- *   - Byte 0     : Variable firmware/advertising state flag byte; confirmed values: 0x00 or 0x01
+ *   - Byte 0     : Confirmed header flag byte (0x00 or 0x01). Does not independently prove lid state.
  *   - Bytes 1..8 : Fixed Noise protocol signature: 01 00 06 02 00 03 DF FF
  *   - Bytes 9..14: Repeating 2-byte [Tag, Value] TLV pairs:
  *     - 0x11          -> Left Earbud
  *     - 0x12 or 0x13  -> Right Earbud
  *     - 0x14          -> Charging Case
- * - Value decoding rules (strictly unchanged):
- *   - 0xFF              -> Disconnected / unknown (null)
- *   - 0..100            -> Not charging: isCharging = false, percentage = v
- *   - 101..164 (0x65..0xA4) -> Charging / in-case (+0x40 offset): isCharging = true, percentage = v - 0x40
- *   - 165..254 (0xA5..0xFE) -> Invalid / out-of-range (rejected as null, never clamped to 100%)
+ *
+ * Earbud battery decoding (isolated to tags 0x11, 0x12, 0x13):
+ *   - 0x00..0x64 (0..100)   -> Direct percentage, NOT_CHARGING (VALID_READING)
+ *   - 0x70..0x76 (112..118) -> percentage = 94 + (raw - 0x70), CHARGING (VALID_READING)
+ *   - 0xFD (253)            -> percentage = 100, CHARGING (VALID_READING)
+ *   - 0xFF (255)            -> percentage = null, UNKNOWN charging (UNKNOWN_VALUE)
+ *   - All other values      -> percentage = null, UNKNOWN charging (UNKNOWN_VALUE)
+ *
+ * Charging-case battery decoding (isolated to tag 0x14):
+ *   - 0x00..0x64 (0..100)   -> Direct percentage, UNKNOWN charging (VALID_READING)
+ *   - All values > 0x64     -> percentage = null, UNKNOWN charging (UNKNOWN_VALUE)
+ *     (including 0x70..0x76, 0xFD, and 0xFF; case charging is never inferred from percentage changes)
  */
 object NoiseBleDecoder {
 
@@ -27,16 +34,19 @@ object NoiseBleDecoder {
     const val SERVICE_UUID_STRING: String = "00004351-0000-1000-8000-00805F9B34FB"
 
     const val TAG_LEFT: Int = 0x11
-    const val TAG_RIGHT_PRIMARY: Int = 0x13
     const val TAG_RIGHT_SECONDARY: Int = 0x12
+    const val TAG_RIGHT_PRIMARY: Int = 0x13
     const val TAG_CASE: Int = 0x14
 
-    const val CHARGING_OFFSET: Int = 0x40
-    const val MAX_CHARGING_RAW_VALUE: Int = 100 + CHARGING_OFFSET // 164 (0xA4)
-    const val UNKNOWN_VALUE: Int = 0xFF
+    const val MAX_DIRECT_PERCENT_BYTE: Int = 0x64 // 100
+    const val EARBUD_CHARGING_RANGE_START: Int = 0x70 // 112 -> 94% charging
+    const val EARBUD_CHARGING_RANGE_END: Int = 0x76 // 118 -> 100% charging
+    const val EARBUD_CHARGING_BASE_PERCENT: Int = 94
+    const val EARBUD_CHARGING_FULL_SPECIAL_BYTE: Int = 0xFD // 253 -> 100% charging
+    const val UNKNOWN_SENTINEL_BYTE: Int = 0xFF // 255 -> unknown / unavailable
 
     /**
-     * Byte 0 of the 0x4351 service-data payload is a confirmed state/flag byte (0x00 or 0x01).
+     * Byte 0 of the 0x4351 service-data payload is a confirmed header flag byte (0x00 or 0x01).
      * Bytes 1..8 (01 00 06 02 00 03 DF FF) are fixed across confirmed captures.
      */
     val ALLOWED_HEADER_FLAG_BYTES: Set<Int> = setOf(0x00, 0x01)
@@ -45,6 +55,25 @@ object NoiseBleDecoder {
     )
     const val HEADER_LENGTH: Int = 9
     private const val TLV_START_OFFSET: Int = HEADER_LENGTH
+
+    enum class ChargingState {
+        CHARGING,
+        NOT_CHARGING,
+        UNKNOWN
+    }
+
+    enum class DecodeStatus {
+        VALID_READING,
+        UNKNOWN_VALUE,
+        ABSENT
+    }
+
+    enum class ComponentType(val displayName: String) {
+        LEFT_EARBUD("Left"),
+        RIGHT_EARBUD("Right"),
+        CHARGING_CASE("Case"),
+        UNKNOWN("Unknown")
+    }
 
     enum class IdentityMatchType {
         CONFIGURED_MAC,
@@ -72,31 +101,70 @@ object NoiseBleDecoder {
         val reason: String = ""
     )
 
+    data class DecodedByteResult(
+        val rawValue: Int,
+        val percentage: Int?,
+        val chargingState: ChargingState,
+        val status: DecodeStatus,
+        val note: String = ""
+    ) {
+        val isValid: Boolean
+            get() = status == DecodeStatus.VALID_READING && percentage != null
+    }
+
     data class ComponentReading(
         val percentage: Int,
-        val isCharging: Boolean,
+        val chargingState: ChargingState,
         val rawTag: Int,
         val rawValue: Int
     ) {
+        val isCharging: Boolean
+            get() = chargingState == ChargingState.CHARGING
+
         fun toLogSummary(): String {
             val hex = "0x%02X".format(rawValue)
-            return if (isCharging) "$percentage%+ ($hex)" else "$percentage% ($hex)"
+            return when (chargingState) {
+                ChargingState.CHARGING -> "$percentage% Charging ($hex)"
+                ChargingState.NOT_CHARGING -> "$percentage% Not Charging ($hex)"
+                ChargingState.UNKNOWN -> "$percentage% Charging=Unknown ($hex)"
+            }
         }
     }
 
     data class DecodedTlvEntry(
         val tag: Int,
         val rawValue: Int,
+        val componentType: ComponentType,
         val componentName: String,
         val percentage: Int?,
-        val isCharging: Boolean,
-        val isInvalidByte: Boolean = false
-    )
+        val chargingState: ChargingState,
+        val status: DecodeStatus,
+        val note: String = ""
+    ) {
+        val isCharging: Boolean
+            get() = chargingState == ChargingState.CHARGING
+    }
+
+    data class UnknownTlvDiagnostic(
+        val componentType: ComponentType,
+        val componentName: String,
+        val rawTag: Int,
+        val rawValue: Int,
+        val status: DecodeStatus,
+        val packetTimestampMillis: Long,
+        val note: String
+    ) {
+        val tagHex: String get() = "0x%02X".format(rawTag)
+        val valueHex: String get() = "0x%02X".format(rawValue)
+    }
 
     data class DecodedBatteryPacket(
         val left: ComponentReading?,
         val right: ComponentReading?,
         val chargingCase: ComponentReading?,
+        val leftStatus: DecodeStatus = if (left != null) DecodeStatus.VALID_READING else DecodeStatus.ABSENT,
+        val rightStatus: DecodeStatus = if (right != null) DecodeStatus.VALID_READING else DecodeStatus.ABSENT,
+        val caseStatus: DecodeStatus = if (chargingCase != null) DecodeStatus.VALID_READING else DecodeStatus.ABSENT,
         val servicePayloadHex: String,
         val rawAdvertisementHex: String,
         val tlvEntries: List<DecodedTlvEntry>,
@@ -106,6 +174,9 @@ object NoiseBleDecoder {
     ) {
         val hasAnyReading: Boolean
             get() = left != null || right != null || chargingCase != null
+
+        val unknownTlvEntries: List<DecodedTlvEntry>
+            get() = tlvEntries.filter { it.status == DecodeStatus.UNKNOWN_VALUE }
     }
 
     data class ExtractedRawAdvertisement(
@@ -128,7 +199,8 @@ object NoiseBleDecoder {
             val stageHint: String = "DECODE",
             val servicePayloadHex: String = "",
             val rawAdvertisementHex: String = "",
-            val headerResult: HeaderValidationResult? = null
+            val headerResult: HeaderValidationResult? = null,
+            val tlvEntries: List<DecodedTlvEntry> = emptyList()
         ) : DecodeResult
     }
 
@@ -225,23 +297,88 @@ object NoiseBleDecoder {
     }
 
     /**
-     * Decodes a single unsigned battery byte according to Noise Air Buds Pro 6 firmware rules.
-     * Returns null when the byte represents disconnected/unknown (0xFF) or is out of valid range
-     * (165..254). Never invents values or clamps invalid bytes to 100%.
+     * Dedicated protocol-specific decoder for Left (0x11) and Right (0x12 / 0x13) earbud battery bytes.
+     * Never applies arbitrary offsets, bitmasks, or clamping to unverified bytes.
      */
-    fun decodeBatteryByte(rawByte: Int): Pair<Int, Boolean>? {
+    fun decodeEarbudBatteryByte(rawByte: Int): DecodedByteResult {
         val value = rawByte and 0xFF
         return when {
-            value == UNKNOWN_VALUE -> null
-            value in 0..100 -> value to false
-            value in 101..MAX_CHARGING_RAW_VALUE -> (value - CHARGING_OFFSET) to true
-            else -> null
+            value in 0..MAX_DIRECT_PERCENT_BYTE -> DecodedByteResult(
+                rawValue = value,
+                percentage = value,
+                chargingState = ChargingState.NOT_CHARGING,
+                status = DecodeStatus.VALID_READING,
+                note = "Direct earbud level ($value%, not charging)"
+            )
+            value in EARBUD_CHARGING_RANGE_START..EARBUD_CHARGING_RANGE_END -> {
+                val pct = EARBUD_CHARGING_BASE_PERCENT + (value - EARBUD_CHARGING_RANGE_START)
+                DecodedByteResult(
+                    rawValue = value,
+                    percentage = pct,
+                    chargingState = ChargingState.CHARGING,
+                    status = DecodeStatus.VALID_READING,
+                    note = "Observed charging mapping 0x%02X -> %d%%".format(value, pct)
+                )
+            }
+            value == EARBUD_CHARGING_FULL_SPECIAL_BYTE -> DecodedByteResult(
+                rawValue = value,
+                percentage = 100,
+                chargingState = ChargingState.CHARGING,
+                status = DecodeStatus.VALID_READING,
+                note = "Observed full-charging byte 0xFD -> 100%"
+            )
+            value == UNKNOWN_SENTINEL_BYTE -> DecodedByteResult(
+                rawValue = value,
+                percentage = null,
+                chargingState = ChargingState.UNKNOWN,
+                status = DecodeStatus.UNKNOWN_VALUE,
+                note = "Unknown/unavailable earbud byte 0xFF"
+            )
+            else -> DecodedByteResult(
+                rawValue = value,
+                percentage = null,
+                chargingState = ChargingState.UNKNOWN,
+                status = DecodeStatus.UNKNOWN_VALUE,
+                note = "Unverified earbud byte 0x%02X".format(value)
+            )
         }
     }
 
     /**
-     * Decodes the Service Data payload associated with 16-bit UUID 0x4351, returning an explicit
-     * [DecodeResult.Accepted] or [DecodeResult.Rejected] with header and TLV diagnostics.
+     * Dedicated protocol-specific decoder for Charging Case (0x14) battery bytes.
+     * Accepts ONLY 0x00..0x64 as valid case percentages and ALWAYS reports [ChargingState.UNKNOWN]
+     * because no dedicated case-charging flag has been verified in the BLE protocol.
+     */
+    fun decodeCaseBatteryByte(rawByte: Int): DecodedByteResult {
+        val value = rawByte and 0xFF
+        return when {
+            value in 0..MAX_DIRECT_PERCENT_BYTE -> DecodedByteResult(
+                rawValue = value,
+                percentage = value,
+                chargingState = ChargingState.UNKNOWN,
+                status = DecodeStatus.VALID_READING,
+                note = "Direct case level ($value%, charging state unknown)"
+            )
+            value == UNKNOWN_SENTINEL_BYTE -> DecodedByteResult(
+                rawValue = value,
+                percentage = null,
+                chargingState = ChargingState.UNKNOWN,
+                status = DecodeStatus.UNKNOWN_VALUE,
+                note = "Unknown/unavailable case byte 0xFF"
+            )
+            else -> DecodedByteResult(
+                rawValue = value,
+                percentage = null,
+                chargingState = ChargingState.UNKNOWN,
+                status = DecodeStatus.UNKNOWN_VALUE,
+                note = "Unverified case byte 0x%02X (>0x64 rejected)".format(value)
+            )
+        }
+    }
+
+    /**
+     * Decodes the Service Data payload associated with 16-bit UUID 0x4351, isolating earbud
+     * decoding (0x11, 0x12, 0x13) from charging-case decoding (0x14).
      */
     fun decodeServiceDataWithResult(
         serviceData: ByteArray,
@@ -276,46 +413,97 @@ object NoiseBleDecoder {
         var left: ComponentReading? = null
         var right: ComponentReading? = null
         var chargingCase: ComponentReading? = null
+        var leftStatus = DecodeStatus.ABSENT
+        var rightStatus = DecodeStatus.ABSENT
+        var caseStatus = DecodeStatus.ABSENT
         val tlvList = mutableListOf<DecodedTlvEntry>()
 
         var index = TLV_START_OFFSET
         while (index + 1 < serviceData.size) {
             val tag = serviceData[index].toInt() and 0xFF
             val rawVal = serviceData[index + 1].toInt() and 0xFF
-            val decoded = decodeBatteryByte(rawVal)
-            val isInvalidByte = rawVal != UNKNOWN_VALUE && decoded == null
 
-            val label = when (tag) {
-                TAG_LEFT -> "Left"
-                TAG_RIGHT_SECONDARY, TAG_RIGHT_PRIMARY -> "Right"
-                TAG_CASE -> "Case"
-                else -> "Tag 0x%02X".format(tag)
+            val componentType = when (tag) {
+                TAG_LEFT -> ComponentType.LEFT_EARBUD
+                TAG_RIGHT_SECONDARY, TAG_RIGHT_PRIMARY -> ComponentType.RIGHT_EARBUD
+                TAG_CASE -> ComponentType.CHARGING_CASE
+                else -> ComponentType.UNKNOWN
+            }
+
+            val label = when (componentType) {
+                ComponentType.LEFT_EARBUD -> "Left"
+                ComponentType.RIGHT_EARBUD -> "Right"
+                ComponentType.CHARGING_CASE -> "Case"
+                ComponentType.UNKNOWN -> "Tag 0x%02X".format(tag)
+            }
+
+            val decoded = when (componentType) {
+                ComponentType.LEFT_EARBUD,
+                ComponentType.RIGHT_EARBUD -> decodeEarbudBatteryByte(rawVal)
+                ComponentType.CHARGING_CASE -> decodeCaseBatteryByte(rawVal)
+                ComponentType.UNKNOWN -> DecodedByteResult(
+                    rawValue = rawVal,
+                    percentage = null,
+                    chargingState = ChargingState.UNKNOWN,
+                    status = DecodeStatus.UNKNOWN_VALUE,
+                    note = "Unrecognized TLV tag 0x%02X".format(tag)
+                )
             }
 
             tlvList.add(
                 DecodedTlvEntry(
                     tag = tag,
                     rawValue = rawVal,
+                    componentType = componentType,
                     componentName = label,
-                    percentage = decoded?.first,
-                    isCharging = decoded?.second ?: false,
-                    isInvalidByte = isInvalidByte
+                    percentage = decoded.percentage,
+                    chargingState = decoded.chargingState,
+                    status = decoded.status,
+                    note = decoded.note
                 )
             )
 
-            if (decoded != null) {
-                val reading = ComponentReading(
-                    percentage = decoded.first,
-                    isCharging = decoded.second,
+            val reading = if (decoded.isValid) {
+                ComponentReading(
+                    percentage = decoded.percentage!!,
+                    chargingState = decoded.chargingState,
                     rawTag = tag,
                     rawValue = rawVal
                 )
-                when (tag) {
-                    TAG_LEFT -> left = reading
-                    TAG_RIGHT_SECONDARY, TAG_RIGHT_PRIMARY -> right = reading
-                    TAG_CASE -> chargingCase = reading
-                }
+            } else {
+                null
             }
+
+            // Strictly isolate channels; on duplicate tags in a single packet, never let an
+            // unknown value clobber an already-decoded valid reading for that same component.
+            when (componentType) {
+                ComponentType.LEFT_EARBUD -> {
+                    if (reading != null) {
+                        left = reading
+                        leftStatus = DecodeStatus.VALID_READING
+                    } else if (left == null) {
+                        leftStatus = decoded.status
+                    }
+                }
+                ComponentType.RIGHT_EARBUD -> {
+                    if (reading != null) {
+                        right = reading
+                        rightStatus = DecodeStatus.VALID_READING
+                    } else if (right == null) {
+                        rightStatus = decoded.status
+                    }
+                }
+                ComponentType.CHARGING_CASE -> {
+                    if (reading != null) {
+                        chargingCase = reading
+                        caseStatus = DecodeStatus.VALID_READING
+                    } else if (chargingCase == null) {
+                        caseStatus = decoded.status
+                    }
+                }
+                ComponentType.UNKNOWN -> Unit
+            }
+
             index += 2
         }
 
@@ -323,6 +511,9 @@ object NoiseBleDecoder {
             left = left,
             right = right,
             chargingCase = chargingCase,
+            leftStatus = leftStatus,
+            rightStatus = rightStatus,
+            caseStatus = caseStatus,
             servicePayloadHex = serviceHex,
             rawAdvertisementHex = rawHex,
             tlvEntries = tlvList,
@@ -333,11 +524,12 @@ object NoiseBleDecoder {
 
         if (!packet.hasAnyReading) {
             return DecodeResult.Rejected(
-                reason = "No valid battery TLV readings (all components 0xFF, missing, or out-of-range)",
+                reason = "No valid battery TLV readings (all components unknown, unverified, or absent)",
                 stageHint = "TLV",
                 servicePayloadHex = serviceHex,
                 rawAdvertisementHex = rawHex,
-                headerResult = headerCheck
+                headerResult = headerCheck,
+                tlvEntries = tlvList
             )
         }
 

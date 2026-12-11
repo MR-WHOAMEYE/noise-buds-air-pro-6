@@ -63,6 +63,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.ble.NoiseBleDecoder
 import com.example.data.ReadingFreshness
 import com.example.ui.theme.MonoSmallStyle
 import com.example.ui.theme.NoiseColors
@@ -178,7 +179,7 @@ fun ParallaxHardwareRender(
 @Composable
 fun MonochromeBatteryIcon(
     percentage: Int?,
-    isCharging: Boolean,
+    chargingState: NoiseBleDecoder.ChargingState,
     modifier: Modifier = Modifier
 ) {
     val fillRatio by animateFloatAsState(
@@ -193,7 +194,7 @@ fun MonochromeBatteryIcon(
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
     ) {
-        if (isCharging) {
+        if (chargingState == NoiseBleDecoder.ChargingState.CHARGING) {
             Icon(
                 imageVector = Icons.Rounded.Bolt,
                 contentDescription = "Charging",
@@ -293,7 +294,7 @@ fun MonochromeBatteryProgressBar(
 fun MonochromeBatteryCard(
     title: String,
     percentage: Int?,
-    isCharging: Boolean,
+    chargingState: NoiseBleDecoder.ChargingState,
     statusText: String,
     lastUpdatedText: String,
     testTagName: String,
@@ -333,7 +334,7 @@ fun MonochromeBatteryCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     MonochromeBatteryIcon(
                         percentage = percentage,
-                        isCharging = isCharging
+                        chargingState = chargingState
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Icon(
@@ -375,24 +376,11 @@ fun MonochromeBatteryCard(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = lastUpdatedText,
-                    style = MonoSmallStyle,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (isCharging) {
-                    Text(
-                        text = "+0x40",
-                        style = MonoSmallStyle,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
-                    )
-                }
-            }
+            Text(
+                text = lastUpdatedText,
+                style = MonoSmallStyle,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
@@ -546,4 +534,22 @@ fun formatCompactSyncTime(timestampMillis: Long, nowMillis: Long): String {
         diffSec < 86_400 -> "${diffSec / 3600}h ago"
         else -> "${diffSec / 86_400}d ago"
     }
+}
+
+fun formatComponentStatusLabel(
+    percentage: Int?,
+    chargingState: NoiseBleDecoder.ChargingState,
+    freshness: ReadingFreshness,
+    chargingText: String,
+    notChargingText: String,
+    chargingUnknownText: String,
+    unavailableText: String
+): String {
+    if (percentage == null) return unavailableText
+    val base = when (chargingState) {
+        NoiseBleDecoder.ChargingState.CHARGING -> chargingText
+        NoiseBleDecoder.ChargingState.NOT_CHARGING -> notChargingText
+        NoiseBleDecoder.ChargingState.UNKNOWN -> chargingUnknownText
+    }
+    return if (freshness == ReadingFreshness.STALE) "Stale · $base" else base
 }

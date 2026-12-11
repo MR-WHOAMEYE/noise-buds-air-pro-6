@@ -138,6 +138,57 @@ internal fun InspectorPipelineDiagnosticsSection(
         Spacer(modifier = Modifier.height(14.dp))
     }
 
+    if (diagnostics.unknownReadings.isNotEmpty()) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("inspector_unknown_tlv_card"),
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            border = BorderStroke(1.dp, NoiseColors.Outline)
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    text = "UNKNOWN / UNVERIFIED TLV VALUES (${diagnostics.unknownReadings.size})",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                diagnostics.unknownReadings.take(6).forEachIndexed { idx, unknown ->
+                    if (idx > 0) {
+                        HorizontalDivider(
+                            modifier = Modifier.padding(vertical = 8.dp),
+                            color = NoiseColors.OutlineVariant
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${unknown.componentName} · Tag ${unknown.tagHex} = ${unknown.valueHex}",
+                            style = MonoSmallStyle,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = formatDiagnosticTime(unknown.packetTimestampMillis),
+                            style = MonoSmallStyle,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "${unknown.status.name} · ${unknown.note}",
+                        style = MonoSmallStyle,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+    }
+
     // 10-Stage Live Pipeline Breakdown
     Surface(
         modifier = Modifier

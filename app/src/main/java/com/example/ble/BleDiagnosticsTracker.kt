@@ -43,6 +43,7 @@ data class DiagnosticAttemptLog(
 data class BleDiagnosticsSnapshot(
     val stages: List<StageDiagnosticEntry> = PipelineStage.entries.map { StageDiagnosticEntry(it) },
     val recentLogs: List<DiagnosticAttemptLog> = emptyList(),
+    val unknownReadings: List<NoiseBleDecoder.UnknownTlvDiagnostic> = emptyList(),
     val lastRejectionReason: String = "",
     val lastCandidateMac: String = "",
     val lastCandidateRssi: Int? = null,
@@ -62,6 +63,7 @@ class BleDiagnosticsTracker {
         PipelineStage.entries.forEach { put(it, StageDiagnosticEntry(it)) }
     }
     private val logBuffer = ArrayDeque<DiagnosticAttemptLog>()
+    private val unknownBuffer = ArrayDeque<NoiseBleDecoder.UnknownTlvDiagnostic>()
 
     private val _snapshot = MutableStateFlow(BleDiagnosticsSnapshot())
     val snapshot: StateFlow<BleDiagnosticsSnapshot> = _snapshot.asStateFlow()
@@ -227,7 +229,12 @@ class BleDiagnosticsTracker {
 
             // Stage 7: TLV decoding
             if (decodeResult !is NoiseBleDecoder.DecodeResult.Accepted) {
-                val reason = (decodeResult as NoiseBleDecoder.DecodeResult.Rejected).reason
+                val rejected = decodeResult as NoiseBleDecoder.DecodeResult.Rejected
+                val reason = rejected.reason
+                recordUnknownEntriesLocked(
+                    entries = rejected.tlvEntries.filter { it.status == NoiseBleDecoder.DecodeStatus.UNKNOWN_VALUE },
+                    timestampMillis = timestampMillis
+                )
                 updateStageLocked(
                     stage = PipelineStage.TLV_DECODING,
                     status = StageStatus.FAILED,
@@ -247,9 +254,21 @@ class BleDiagnosticsTracker {
             }
 
             val packet = decodeResult.packet
-            val tlvSummary = "L=${packet.left?.toLogSummary() ?: "--"}, " +
-                "R=${packet.right?.toLogSummary() ?: "--"}, " +
-                "Case=${packet.chargingCase?.toLogSummary() ?: "--"}"
+            recordUnknownEntriesLocked(
+                entries = packet.unknownTlvEntries,
+                timestampMillis = timestampMillis
+            )
+            val unknownNote = if (packet.unknownTlvEntries.isNotEmpty()) {
+                val tags = packet.unknownTlvEntries.joinToString(", ") {
+                    "${it.componentName}(0x%02X=0x%02X)".format(it.tag, it.rawValue)
+                }
+                " · Unknown: $tags"
+            } else {
+                ""
+            }
+            val tlvSummary = "L=${packet.left?.toLogSummary() ?: packet.leftStatus.name}, " +
+                "R=${packet.right?.toLogSummary() ?: packet.rightStatus.name}, " +
+                "Case=${packet.chargingCase?.toLogSummary() ?: packet.caseStatus.name}$unknownNote"
             updateStageLocked(
                 stage = PipelineStage.TLV_DECODING,
                 status = StageStatus.PASSED,
@@ -401,7 +420,34 @@ class BleDiagnosticsTracker {
                 stageMap[stage] = StageDiagnosticEntry(stage)
             }
             logBuffer.clear()
+            unknownBuffer.clear()
             _snapshot.value = BleDiagnosticsSnapshot()
+        }
+    }
+
+    private fun recordUnknownEntriesLocked(
+        entries: List<NoiseBleDecoder.DecodedTlvEntry>,
+        timestampMillis: Long
+    ) {
+        entries.forEach { entry ->
+            unknownBuffer.addFirst(
+                NoiseBleDecoder.UnknownTlvDiagnostic(
+                    componentType = entry.componentType,
+                    componentName = entry.componentName,
+                    rawTag = entry.tag,
+                    rawValue = entry.rawValue,
+                    status = entry.status,
+                    packetTimestampMillis = timestampMillis,
+                    note = entry.note
+                )
+            )
+            while (unknownBuffer.size > MAX_UNKNOWN_ENTRIES) {
+                unknownBuffer.removeLast()
+            }
+            BlePipelineLogger.warn(
+                "unknown_tlv component=${entry.componentName} tag=0x%02X raw=0x%02X status=${entry.status.name} ts=$timestampMillis note=\"${entry.note}\""
+                    .format(entry.tag, entry.rawValue)
+            )
         }
     }
 
@@ -459,6 +505,7 @@ class BleDiagnosticsTracker {
         _snapshot.value = current.copy(
             stages = PipelineStage.entries.map { stageMap[it] ?: StageDiagnosticEntry(it) },
             recentLogs = logBuffer.toList(),
+            unknownReadings = unknownBuffer.toList(),
             lastRejectionReason = rejectionReason ?: current.lastRejectionReason,
             lastCandidateMac = candidateMac ?: current.lastCandidateMac,
             lastCandidateRssi = candidateRssi ?: current.lastCandidateRssi,
@@ -470,6 +517,7 @@ class BleDiagnosticsTracker {
 
     companion object {
         private const val MAX_LOG_ENTRIES = 30
+        private const val MAX_UNKNOWN_ENTRIES = 20
         val shared: BleDiagnosticsTracker = BleDiagnosticsTracker()
     }
 }

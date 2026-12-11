@@ -704,9 +704,16 @@ class NoiseBleScannerManager private constructor(context: Context) {
             diagnostics.recordRepositoryPersistence(
                 committed = saved,
                 detail = if (saved) {
-                    "Saved L=${acceptedPacket.left?.percentage ?: "--"}%, " +
-                        "R=${acceptedPacket.right?.percentage ?: "--"}%, " +
-                        "Case=${acceptedPacket.chargingCase?.percentage ?: "--"}% (${identityResult.normalizedMac})"
+                    val leftSummary = acceptedPacket.left?.let {
+                        "${it.percentage}% (${it.chargingState.name})"
+                    } ?: "unchanged (${acceptedPacket.leftStatus.name})"
+                    val rightSummary = acceptedPacket.right?.let {
+                        "${it.percentage}% (${it.chargingState.name})"
+                    } ?: "unchanged (${acceptedPacket.rightStatus.name})"
+                    val caseSummary = acceptedPacket.chargingCase?.let {
+                        "${it.percentage}% (${it.chargingState.name})"
+                    } ?: "unchanged (${acceptedPacket.caseStatus.name})"
+                    "Saved L=$leftSummary, R=$rightSummary, Case=$caseSummary (${identityResult.normalizedMac})"
                 } else {
                     "Repository rejected commit for ${identityResult.normalizedMac}"
                 },

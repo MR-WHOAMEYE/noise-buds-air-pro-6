@@ -53,6 +53,7 @@ import com.example.ui.components.NoisePrimaryButton
 import com.example.ui.components.ParallaxHardwareRender
 import com.example.ui.components.StatusPillBadge
 import com.example.ui.components.formatCompactSyncTime
+import com.example.ui.components.formatComponentStatusLabel
 import com.example.ui.components.formatFreshnessTimestamp
 import com.example.ui.theme.MonoSmallStyle
 import com.example.ui.theme.NoiseColors
@@ -222,24 +223,25 @@ fun DashboardScreen(
                 }
             }
 
+            val chargingLabel = stringResource(R.string.charge_state_charging)
+            val notChargingLabel = stringResource(R.string.charge_state_not_charging)
+            val chargingUnknownLabel = stringResource(R.string.charge_state_charging_unknown)
+            val unavailableLabel = stringResource(R.string.charge_state_unknown)
+
             // Card 1: LEFT BUD
             MonochromeBatteryCard(
                 title = stringResource(R.string.card_left_bud),
                 percentage = persisted.leftPercent,
-                isCharging = persisted.leftCharging,
-                statusText = when {
-                    persisted.leftPercent == null -> stringResource(R.string.charge_state_unknown)
-                    uiState.leftFreshness == ReadingFreshness.STALE -> {
-                        val base = if (persisted.leftCharging) {
-                            stringResource(R.string.charge_state_charging)
-                        } else {
-                            stringResource(R.string.charge_state_not_charging)
-                        }
-                        "Stale · $base"
-                    }
-                    persisted.leftCharging -> stringResource(R.string.charge_state_charging)
-                    else -> stringResource(R.string.charge_state_not_charging)
-                },
+                chargingState = persisted.leftChargingState,
+                statusText = formatComponentStatusLabel(
+                    percentage = persisted.leftPercent,
+                    chargingState = persisted.leftChargingState,
+                    freshness = uiState.leftFreshness,
+                    chargingText = chargingLabel,
+                    notChargingText = notChargingLabel,
+                    chargingUnknownText = chargingUnknownLabel,
+                    unavailableText = unavailableLabel
+                ),
                 lastUpdatedText = formatFreshnessTimestamp(
                     timestampMillis = persisted.leftUpdatedAt,
                     nowMillis = uiState.nowMillis,
@@ -255,20 +257,16 @@ fun DashboardScreen(
             MonochromeBatteryCard(
                 title = stringResource(R.string.card_right_bud),
                 percentage = persisted.rightPercent,
-                isCharging = persisted.rightCharging,
-                statusText = when {
-                    persisted.rightPercent == null -> stringResource(R.string.charge_state_unknown)
-                    uiState.rightFreshness == ReadingFreshness.STALE -> {
-                        val base = if (persisted.rightCharging) {
-                            stringResource(R.string.charge_state_charging)
-                        } else {
-                            stringResource(R.string.charge_state_not_charging)
-                        }
-                        "Stale · $base"
-                    }
-                    persisted.rightCharging -> stringResource(R.string.charge_state_charging)
-                    else -> stringResource(R.string.charge_state_not_charging)
-                },
+                chargingState = persisted.rightChargingState,
+                statusText = formatComponentStatusLabel(
+                    percentage = persisted.rightPercent,
+                    chargingState = persisted.rightChargingState,
+                    freshness = uiState.rightFreshness,
+                    chargingText = chargingLabel,
+                    notChargingText = notChargingLabel,
+                    chargingUnknownText = chargingUnknownLabel,
+                    unavailableText = unavailableLabel
+                ),
                 lastUpdatedText = formatFreshnessTimestamp(
                     timestampMillis = persisted.rightUpdatedAt,
                     nowMillis = uiState.nowMillis,
@@ -284,20 +282,16 @@ fun DashboardScreen(
             MonochromeBatteryCard(
                 title = stringResource(R.string.card_charging_case),
                 percentage = persisted.casePercent,
-                isCharging = persisted.caseCharging,
-                statusText = when {
-                    persisted.casePercent == null -> stringResource(R.string.charge_state_unknown)
-                    uiState.caseFreshness == ReadingFreshness.STALE -> {
-                        val base = if (persisted.caseCharging) {
-                            stringResource(R.string.charge_state_charging)
-                        } else {
-                            stringResource(R.string.charge_state_last_detected)
-                        }
-                        "Stale · $base"
-                    }
-                    persisted.caseCharging -> stringResource(R.string.charge_state_charging)
-                    else -> stringResource(R.string.charge_state_available)
-                },
+                chargingState = persisted.caseChargingState,
+                statusText = formatComponentStatusLabel(
+                    percentage = persisted.casePercent,
+                    chargingState = persisted.caseChargingState,
+                    freshness = uiState.caseFreshness,
+                    chargingText = chargingLabel,
+                    notChargingText = notChargingLabel,
+                    chargingUnknownText = chargingUnknownLabel,
+                    unavailableText = unavailableLabel
+                ),
                 lastUpdatedText = formatFreshnessTimestamp(
                     timestampMillis = persisted.caseUpdatedAt,
                     nowMillis = uiState.nowMillis,

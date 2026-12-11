@@ -39,6 +39,7 @@ import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import com.example.MainActivity
 import com.example.R
+import com.example.ble.NoiseBleDecoder
 import com.example.ble.NoiseBleScannerManager
 import com.example.data.BatteryRepository
 import com.example.data.PersistedBudsState
@@ -140,21 +141,21 @@ class BudsBatteryWidget : GlanceAppWidget() {
                 CompactMetricPill(
                     label = "L",
                     percent = state.leftPercent,
-                    charging = state.leftCharging,
+                    chargingState = state.leftChargingState,
                     modifier = GlanceModifier.defaultWeight()
                 )
                 Spacer(modifier = GlanceModifier.width(4.dp))
                 CompactMetricPill(
                     label = "R",
                     percent = state.rightPercent,
-                    charging = state.rightCharging,
+                    chargingState = state.rightChargingState,
                     modifier = GlanceModifier.defaultWeight()
                 )
                 Spacer(modifier = GlanceModifier.width(4.dp))
                 CompactMetricPill(
                     label = "C",
                     percent = state.casePercent,
-                    charging = state.caseCharging,
+                    chargingState = state.caseChargingState,
                     modifier = GlanceModifier.defaultWeight()
                 )
             }
@@ -203,21 +204,21 @@ class BudsBatteryWidget : GlanceAppWidget() {
                 WideMetricCard(
                     label = "LEFT",
                     percent = state.leftPercent,
-                    charging = state.leftCharging,
+                    chargingState = state.leftChargingState,
                     modifier = GlanceModifier.defaultWeight()
                 )
                 Spacer(modifier = GlanceModifier.width(6.dp))
                 WideMetricCard(
                     label = "RIGHT",
                     percent = state.rightPercent,
-                    charging = state.rightCharging,
+                    chargingState = state.rightChargingState,
                     modifier = GlanceModifier.defaultWeight()
                 )
                 Spacer(modifier = GlanceModifier.width(6.dp))
                 WideMetricCard(
                     label = "CASE",
                     percent = state.casePercent,
-                    charging = state.caseCharging,
+                    chargingState = state.caseChargingState,
                     modifier = GlanceModifier.defaultWeight()
                 )
             }
@@ -228,7 +229,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
     private fun CompactMetricPill(
         label: String,
         percent: Int?,
-        charging: Boolean,
+        chargingState: NoiseBleDecoder.ChargingState,
         modifier: GlanceModifier
     ) {
         Column(
@@ -247,7 +248,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
                 )
             )
             Text(
-                text = formatPercent(percent, charging),
+                text = formatPercent(percent, chargingState),
                 style = TextStyle(
                     color = if (percent != null) WidgetColors.OnSurface else WidgetColors.Muted,
                     fontSize = 12.sp,
@@ -261,7 +262,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
     private fun WideMetricCard(
         label: String,
         percent: Int?,
-        charging: Boolean,
+        chargingState: NoiseBleDecoder.ChargingState,
         modifier: GlanceModifier
     ) {
         Row(
@@ -281,7 +282,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
                     )
                 )
                 Text(
-                    text = formatPercent(percent, charging),
+                    text = formatPercent(percent, chargingState),
                     style = TextStyle(
                         color = if (percent != null) WidgetColors.OnSurface else WidgetColors.Muted,
                         fontSize = 15.sp,
@@ -315,9 +316,12 @@ class BudsBatteryWidget : GlanceAppWidget() {
         private val WIDE_4X1 = DpSize(250.dp, 72.dp)
         private const val REFRESH_FEEDBACK_WINDOW_MS = 20_000L
 
-        internal fun formatPercent(percent: Int?, charging: Boolean): String {
+        internal fun formatPercent(
+            percent: Int?,
+            chargingState: NoiseBleDecoder.ChargingState
+        ): String {
             val value = percent ?: return "--"
-            return if (charging) "$value%+" else "$value%"
+            return if (chargingState == NoiseBleDecoder.ChargingState.CHARGING) "$value%+" else "$value%"
         }
 
         internal fun formatWidgetStatus(

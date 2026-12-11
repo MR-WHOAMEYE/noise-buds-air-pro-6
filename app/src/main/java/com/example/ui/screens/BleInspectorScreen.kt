@@ -275,28 +275,47 @@ fun BleInspectorScreen(
                                     color = NoiseColors.OutlineVariant
                                 )
                             }
-                            val pctDisplay = when {
-                                entry.percentage != null && entry.isCharging -> "${entry.percentage}% (Charging +0x40)"
-                                entry.percentage != null -> "${entry.percentage}%"
-                                entry.isInvalidByte -> "Invalid (0x%02X)".format(entry.rawValue)
-                                else -> "Disconnected (0xFF)"
+                            val pctDisplay = when (entry.status) {
+                                NoiseBleDecoder.DecodeStatus.VALID_READING -> {
+                                    val chargeLabel = when (entry.chargingState) {
+                                        NoiseBleDecoder.ChargingState.CHARGING -> "Charging"
+                                        NoiseBleDecoder.ChargingState.NOT_CHARGING -> "Not Charging"
+                                        NoiseBleDecoder.ChargingState.UNKNOWN -> "Charging state unknown"
+                                    }
+                                    "${entry.percentage}% · $chargeLabel"
+                                }
+                                NoiseBleDecoder.DecodeStatus.UNKNOWN_VALUE ->
+                                    "UNKNOWN_VALUE (0x%02X)".format(entry.rawValue)
+                                NoiseBleDecoder.DecodeStatus.ABSENT -> "ABSENT"
                             }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "0x%02X → %s: %s".format(entry.tag, entry.componentName, pctDisplay),
-                                    style = MonoMediumStyle,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "0x%02X".format(entry.rawValue),
-                                    style = MonoSmallStyle,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "0x%02X → %s: %s".format(entry.tag, entry.componentName, pctDisplay),
+                                        style = MonoMediumStyle,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "0x%02X".format(entry.rawValue),
+                                        style = MonoSmallStyle,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (entry.note.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = entry.note,
+                                        style = MonoSmallStyle,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                         }
                     }

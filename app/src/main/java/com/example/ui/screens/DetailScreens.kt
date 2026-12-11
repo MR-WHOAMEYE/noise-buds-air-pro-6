@@ -35,7 +35,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.BluetoothSearching
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.BatteryStd
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Headphones
@@ -69,6 +69,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.ble.NoiseBleDecoder
 import com.example.data.BatteryHistoryPoint
 import com.example.data.ReadingFreshness
 import com.example.ui.NoiseBudsUiState
@@ -76,6 +77,7 @@ import com.example.ui.components.MonochromeBatteryIcon
 import com.example.ui.components.MonochromeBatteryProgressBar
 import com.example.ui.components.NoiseHaptics
 import com.example.ui.components.ParallaxHardwareRender
+import com.example.ui.components.formatComponentStatusLabel
 import com.example.ui.components.formatFreshnessTimestamp
 import com.example.ui.theme.MonoSmallStyle
 import com.example.ui.theme.NoiseColors
@@ -100,7 +102,7 @@ fun EarbudDetailScreen(
 
     val persisted = uiState.persisted
     val percentage = if (isLeft) persisted.leftPercent else persisted.rightPercent
-    val isCharging = if (isLeft) persisted.leftCharging else persisted.rightCharging
+    val chargingState = if (isLeft) persisted.leftChargingState else persisted.rightChargingState
     val updatedAt = if (isLeft) persisted.leftUpdatedAt else persisted.rightUpdatedAt
     val freshness = if (isLeft) uiState.leftFreshness else uiState.rightFreshness
 
@@ -239,14 +241,14 @@ fun EarbudDetailScreen(
                         )
                         MonochromeBatteryIcon(
                             percentage = percentage,
-                            isCharging = isCharging
+                            chargingState = chargingState
                         )
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (isCharging) {
+                        if (chargingState == NoiseBleDecoder.ChargingState.CHARGING) {
                             Icon(
                                 imageVector = Icons.Rounded.Bolt,
                                 contentDescription = null,
@@ -256,11 +258,15 @@ fun EarbudDetailScreen(
                             Spacer(modifier = Modifier.width(4.dp))
                         }
                         Text(
-                            text = when {
-                                percentage == null -> stringResource(R.string.charge_state_unknown)
-                                isCharging -> stringResource(R.string.charge_state_charging)
-                                else -> stringResource(R.string.charge_state_not_charging)
-                            },
+                            text = formatComponentStatusLabel(
+                                percentage = percentage,
+                                chargingState = chargingState,
+                                freshness = freshness,
+                                chargingText = stringResource(R.string.charge_state_charging),
+                                notChargingText = stringResource(R.string.charge_state_not_charging),
+                                chargingUnknownText = stringResource(R.string.charge_state_charging_unknown),
+                                unavailableText = stringResource(R.string.charge_state_unknown)
+                            ),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -418,21 +424,22 @@ fun ChargingCaseDetailScreen(
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = when {
-                                    persisted.casePercent == null -> stringResource(R.string.charge_state_unknown)
-                                    uiState.caseFreshness == ReadingFreshness.STALE -> {
-                                        if (persisted.caseCharging) "Stale · Charging" else "Stale · Last detected"
-                                    }
-                                    persisted.caseCharging -> stringResource(R.string.charge_state_charging)
-                                    else -> stringResource(R.string.charge_state_last_detected)
-                                },
+                                text = formatComponentStatusLabel(
+                                    percentage = persisted.casePercent,
+                                    chargingState = persisted.caseChargingState,
+                                    freshness = uiState.caseFreshness,
+                                    chargingText = stringResource(R.string.charge_state_charging),
+                                    notChargingText = stringResource(R.string.charge_state_not_charging),
+                                    chargingUnknownText = stringResource(R.string.charge_state_charging_unknown),
+                                    unavailableText = stringResource(R.string.charge_state_unknown)
+                                ),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         MonochromeBatteryIcon(
                             percentage = persisted.casePercent,
-                            isCharging = persisted.caseCharging
+                            chargingState = persisted.caseChargingState
                         )
                     }
 
@@ -568,13 +575,26 @@ fun DeviceHubScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
+            val chargingLabel = stringResource(R.string.charge_state_charging)
+            val notChargingLabel = stringResource(R.string.charge_state_not_charging)
+            val chargingUnknownLabel = stringResource(R.string.charge_state_charging_unknown)
+            val unavailableLabel = stringResource(R.string.charge_state_unknown)
+
             DeviceActionCard(
                 icon = Icons.Rounded.Headphones,
                 title = "Left Earbud",
                 subtitle = persisted.leftPercent?.let {
-                    val stalePrefix = if (uiState.leftFreshness == ReadingFreshness.STALE) "Stale · " else ""
-                    "$stalePrefix$it% · ${if (persisted.leftCharging) "Charging" else "Not Charging"}"
-                } ?: "Unavailable",
+                    val stateLabel = formatComponentStatusLabel(
+                        percentage = it,
+                        chargingState = persisted.leftChargingState,
+                        freshness = uiState.leftFreshness,
+                        chargingText = chargingLabel,
+                        notChargingText = notChargingLabel,
+                        chargingUnknownText = chargingUnknownLabel,
+                        unavailableText = unavailableLabel
+                    )
+                    "$it% · $stateLabel"
+                } ?: unavailableLabel,
                 onClick = onOpenLeftBudDetail,
                 testTag = "device_tab_left_bud"
             )
@@ -584,21 +604,37 @@ fun DeviceHubScreen(
                 icon = Icons.Rounded.Headphones,
                 title = "Right Earbud",
                 subtitle = persisted.rightPercent?.let {
-                    val stalePrefix = if (uiState.rightFreshness == ReadingFreshness.STALE) "Stale · " else ""
-                    "$stalePrefix$it% · ${if (persisted.rightCharging) "Charging" else "Not Charging"}"
-                } ?: "Unavailable",
+                    val stateLabel = formatComponentStatusLabel(
+                        percentage = it,
+                        chargingState = persisted.rightChargingState,
+                        freshness = uiState.rightFreshness,
+                        chargingText = chargingLabel,
+                        notChargingText = notChargingLabel,
+                        chargingUnknownText = chargingUnknownLabel,
+                        unavailableText = unavailableLabel
+                    )
+                    "$it% · $stateLabel"
+                } ?: unavailableLabel,
                 onClick = onOpenRightBudDetail,
                 testTag = "device_tab_right_bud"
             )
             Spacer(modifier = Modifier.height(10.dp))
 
             DeviceActionCard(
-                icon = Icons.Rounded.BatteryChargingFull,
+                icon = Icons.Rounded.BatteryStd,
                 title = "Charging Case",
                 subtitle = persisted.casePercent?.let {
-                    val stalePrefix = if (uiState.caseFreshness == ReadingFreshness.STALE) "Stale · " else ""
-                    "$stalePrefix$it% · Dual perspective & history"
-                } ?: "Unavailable",
+                    val stateLabel = formatComponentStatusLabel(
+                        percentage = it,
+                        chargingState = persisted.caseChargingState,
+                        freshness = uiState.caseFreshness,
+                        chargingText = chargingLabel,
+                        notChargingText = notChargingLabel,
+                        chargingUnknownText = chargingUnknownLabel,
+                        unavailableText = unavailableLabel
+                    )
+                    "$it% · $stateLabel"
+                } ?: unavailableLabel,
                 onClick = onOpenCaseDetail,
                 testTag = "device_tab_case"
             )
