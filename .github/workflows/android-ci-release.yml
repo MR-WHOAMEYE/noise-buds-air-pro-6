@@ -1,0 +1,140 @@
+name: Android CI & Release APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional GitHub Release tag (e.g. v1.0.0). Leave empty for CI build only.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Test, Build APK & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Ensure Gradle wrapper is executable
+        run: |
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+          else
+            gradle wrapper --gradle-version 9.3.1
+            chmod +x ./gradlew
+          fi
+
+      - name: Generate debug keystore for CI if missing
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest
+
+      - name: Prepare signing mode and version tag
+        id: build_meta
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            IS_RELEASE="true"
+          elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+            IS_RELEASE="true"
+          else
+            TAG="ci-${GITHUB_SHA::7}"
+            IS_RELEASE="false"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "is_release=${IS_RELEASE}" >> "$GITHUB_OUTPUT"
+
+          if [[ -n "$KEYSTORE_BASE64" && -n "$STORE_PASSWORD" && -n "$KEY_PASSWORD" ]]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
+            echo "signed_release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build signed Release APK
+        if: steps.build_meta.outputs.signed_release == 'true'
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          ./gradlew :app:assembleRelease
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk \
+            "dist/NoiseBuds-${{ steps.build_meta.outputs.tag }}-release.apk"
+
+      - name: Build Debug APK (fallback when release signing secrets are not set)
+        if: steps.build_meta.outputs.signed_release != 'true'
+        run: |
+          ./gradlew :app:assembleDebug
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk \
+            "dist/NoiseBuds-${{ steps.build_meta.outputs.tag }}-debug.apk"
+
+      - name: Generate SHA-256 checksum
+        run: |
+          cd dist
+          sha256sum *.apk > checksums.txt
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: noise-buds-apk-${{ steps.build_meta.outputs.tag }}
+          path: dist/*
+          retention-days: 30
+
+      - name: Publish GitHub Release with APK
+        if: steps.build_meta.outputs.is_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.build_meta.outputs.tag }}
+          name: Noise Buds ${{ steps.build_meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/*.apk
+            dist/checksums.txt
+
+      - name: Clean up temporary keystore files
+        if: always()
+        run: rm -f my-upload-key.jks debug.keystore
