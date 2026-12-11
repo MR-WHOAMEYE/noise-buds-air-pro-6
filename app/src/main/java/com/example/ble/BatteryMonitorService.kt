@@ -54,7 +54,10 @@ class BatteryMonitorService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_SCAN_NOW -> {
-                scannerManager.startScanBurst()
+                scannerManager.startScanBurst(
+                    caller = ScanCaller.FOREGROUND_SERVICE,
+                    replaceExisting = true
+                )
                 return START_STICKY
             }
         }
@@ -99,7 +102,11 @@ class BatteryMonitorService : Service() {
         periodicScanJob = serviceScope.launch {
             while (isActive) {
                 if (scannerManager.hasBleScanPermissions() && scannerManager.isBluetoothEnabled()) {
-                    scannerManager.startScanBurst(durationSeconds = 8)
+                    scannerManager.startScanBurst(
+                        durationSeconds = 8,
+                        caller = ScanCaller.FOREGROUND_SERVICE,
+                        replaceExisting = false
+                    )
                 }
                 delay(PERIODIC_BURST_INTERVAL_MS)
             }

@@ -75,7 +75,8 @@ import com.example.ui.theme.NoiseColors
 fun BleInspectorScreen(
     uiState: NoiseBudsUiState,
     onBack: () -> Unit,
-    onTriggerScan: () -> Unit
+    onTriggerScan: () -> Unit,
+    onAdoptDetectedMac: () -> Unit = {}
 ) {
     val scrollState = rememberScrollState()
     val context = LocalContext.current
@@ -191,8 +192,34 @@ fun BleInspectorScreen(
                         color = NoiseColors.OutlineVariant
                     )
                     InspectorMetaRow(
-                        label = stringResource(R.string.inspector_mac_label),
-                        value = persisted.detectedMacAddress.ifBlank { "${persisted.targetMacAddress} (Configured)" }
+                        label = "Configured MAC",
+                        value = persisted.targetMacAddress
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = 10.dp),
+                        color = NoiseColors.OutlineVariant
+                    )
+                    InspectorMetaRow(
+                        label = "Detected MAC",
+                        value = when {
+                            persisted.detectedMacAddress.isNotBlank() && persisted.hasMacMismatch ->
+                                "${persisted.detectedMacAddress} (Name Match)"
+                            persisted.detectedMacAddress.isNotBlank() ->
+                                persisted.detectedMacAddress
+                            uiState.diagnostics.lastCandidateMac.isNotBlank() ->
+                                "${uiState.diagnostics.lastCandidateMac} (Candidate)"
+                            else -> "--"
+                        }
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = 10.dp),
+                        color = NoiseColors.OutlineVariant
+                    )
+                    InspectorMetaRow(
+                        label = "Header Variant",
+                        value = activePacket?.let {
+                            "Flag 0x%02X".format(it.headerFlagByte)
+                        } ?: "--"
                     )
                     HorizontalDivider(
                         modifier = Modifier.padding(vertical = 10.dp),
@@ -200,10 +227,21 @@ fun BleInspectorScreen(
                     )
                     InspectorMetaRow(
                         label = stringResource(R.string.inspector_rssi_label),
-                        value = persisted.lastRssi?.let { "$it dBm" } ?: "--"
+                        value = (persisted.lastRssi ?: uiState.diagnostics.lastCandidateRssi)
+                            ?.let { "$it dBm" } ?: "--"
                     )
                 }
             }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            InspectorPipelineDiagnosticsSection(
+                diagnostics = uiState.diagnostics,
+                configuredMac = persisted.targetMacAddress,
+                detectedMac = persisted.detectedMacAddress,
+                hasMacMismatch = persisted.hasMacMismatch,
+                onAdoptDetectedMac = onAdoptDetectedMac
+            )
 
             Spacer(modifier = Modifier.height(14.dp))
 

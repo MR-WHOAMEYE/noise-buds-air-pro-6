@@ -3,8 +3,8 @@ package com.example.ble
 import android.util.Log
 
 /**
- * Structured logger for the BLE-to-UI telemetry pipeline.
- * Safely falls back to no-op in pure JVM unit tests where android.util.Log is unmocked.
+ * Structured logger for each stage (1..10) of the BLE-to-UI telemetry pipeline.
+ * Safely falls back to customSink / no-op in pure JVM unit tests where android.util.Log is unmocked.
  */
 object BlePipelineLogger {
     const val TAG: String = "NoiseBlePipeline"
@@ -12,37 +12,17 @@ object BlePipelineLogger {
     @Volatile
     var customSink: ((level: String, message: String) -> Unit)? = null
 
-    fun logAdvertisement(
-        macAddress: String,
-        advertisementTimestampMs: Long,
-        serviceUuid: String,
-        rawServiceDataHex: String,
-        accepted: Boolean,
-        reason: String,
-        leftSummary: String,
-        rightSummary: String,
-        caseSummary: String,
-        repositoryUpdatedAtMs: Long?
+    fun logStage(
+        stage: PipelineStage,
+        passed: Boolean,
+        detail: String
     ) {
-        val status = if (accepted) "ACCEPTED" else "REJECTED"
-        val repoTs = repositoryUpdatedAtMs?.toString() ?: "NONE"
-        val message = buildString {
-            append("adv_pipeline ")
-            append("mac=").append(macAddress.ifBlank { "UNKNOWN" })
-            append(" advTs=").append(advertisementTimestampMs)
-            append(" uuid=").append(serviceUuid)
-            append(" serviceDataHex=[").append(rawServiceDataHex.ifBlank { "NONE" }).append("]")
-            append(" status=").append(status)
-            append(" reason=\"").append(reason).append("\"")
-            append(" parsed=(L=").append(leftSummary)
-            append(", R=").append(rightSummary)
-            append(", Case=").append(caseSummary).append(")")
-            append(" repoUpdatedAt=").append(repoTs)
-        }
-        if (accepted) {
+        val outcome = if (passed) "OK" else "FAIL"
+        val message = "stage=${stage.number}_${stage.name} outcome=$outcome detail=\"$detail\""
+        if (passed) {
             info(message)
         } else {
-            debug(message)
+            warn(message)
         }
     }
 
@@ -54,7 +34,19 @@ object BlePipelineLogger {
         updatedAtMs: Long
     ) {
         info(
-            "repo_commit mac=$macAddress parsed=(L=$leftSummary, R=$rightSummary, Case=$caseSummary) repoUpdatedAt=$updatedAtMs"
+            "stage=9_REPOSITORY_PERSISTENCE outcome=OK mac=$macAddress parsed=(L=$leftSummary, R=$rightSummary, Case=$caseSummary) repoUpdatedAt=$updatedAtMs"
+        )
+    }
+
+    fun logUiUpdated(
+        leftPercent: Int?,
+        rightPercent: Int?,
+        casePercent: Int?,
+        freshness: String,
+        updatedAtMs: Long
+    ) {
+        info(
+            "stage=10_UI_STATE_UPDATED outcome=OK L=${leftPercent ?: "--"} R=${rightPercent ?: "--"} Case=${casePercent ?: "--"} freshness=$freshness ts=$updatedAtMs"
         )
     }
 

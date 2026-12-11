@@ -70,6 +70,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.ble.ScanCaller
 import com.example.ui.NoiseBudsViewModel
 import com.example.ui.components.NoiseHaptics
 import com.example.ui.screens.BleInspectorScreen
@@ -328,6 +329,7 @@ fun NoiseBudsApp(
                     uiState = uiState,
                     contentPadding = innerPadding,
                     onUpdateMacAddress = { mac -> viewModel.updateTargetMacAddress(mac) },
+                    onAdoptDetectedMac = { viewModel.adoptDetectedMacAddress() },
                     onSwapLeftRightChange = { viewModel.setSwapLeftRight(it) },
                     onBackgroundMonitoringChange = { enabled ->
                         if (enabled && !uiState.hasBlePermissions) {
@@ -381,9 +383,10 @@ fun NoiseBudsApp(
                         if (!uiState.hasBlePermissions) {
                             permissionLauncher.launch(viewModel.requiredRuntimePermissions())
                         } else {
-                            viewModel.startScanBurst()
+                            viewModel.startScanBurst(caller = ScanCaller.INSPECTOR)
                         }
-                    }
+                    },
+                    onAdoptDetectedMac = { viewModel.adoptDetectedMacAddress() }
                 )
             }
         }

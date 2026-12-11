@@ -12,10 +12,13 @@ import org.junit.Test
 class NoiseBleDecoderTest {
 
     companion object {
-        // Test-only captured BLE advertisement fixture (never included in production main source)
+        // Test-only captured BLE advertisement fixtures (never included in production main source)
         const val CAPTURED_RAW_ADV_HEX: String =
             "02 01 18 15 09 4E 6F 69 73 65 20 41 69 72 20 42 75 64 73 20 50 72 6F 20 36 " +
                 "12 16 51 43 01 01 00 06 02 00 03 DF FF 11 33 13 56 14 2B"
+
+        const val CAPTURED_FLAG_00_SERVICE_HEX: String =
+            "00 01 00 06 02 00 03 DF FF 11 3E 12 5C 14 58"
     }
 
     @Test
@@ -27,6 +30,7 @@ class NoiseBleDecoderTest {
         val decoded = (result as NoiseBleDecoder.DecodeResult.Accepted).packet
 
         assertEquals("Noise Air Buds Pro 6", decoded.parsedDeviceName)
+        assertEquals(0x01, decoded.headerFlagByte)
 
         // 0x11 -> 0x33 = 51%, not charging
         val left = decoded.left
@@ -45,6 +49,63 @@ class NoiseBleDecoderTest {
         assertNotNull(caseReading)
         assertEquals(43, caseReading?.percentage)
         assertFalse(caseReading?.isCharging ?: true)
+    }
+
+    @Test
+    fun decodeServiceData_acceptsConfirmedFlag0x00VariantAndDecodesExactPercentages() {
+        val payload = NoiseBleDecoder.hexStringToByteArray(CAPTURED_FLAG_00_SERVICE_HEX)
+        assertTrue(NoiseBleDecoder.matchesHeaderPrefix(payload))
+
+        val result = NoiseBleDecoder.decodeServiceDataWithResult(
+            serviceData = payload,
+            parsedDeviceName = NoiseBleDecoder.DEFAULT_DEVICE_NAME
+        )
+        assertTrue(result is NoiseBleDecoder.DecodeResult.Accepted)
+
+        val accepted = result as NoiseBleDecoder.DecodeResult.Accepted
+        assertEquals(0x00, accepted.headerResult.flagByte)
+        assertEquals(0x00, accepted.packet.headerFlagByte)
+
+        // 0x11 -> 0x3E = 62%, not charging
+        assertEquals(62, accepted.packet.left?.percentage)
+        assertFalse(accepted.packet.left?.isCharging ?: true)
+
+        // 0x12 -> 0x5C = 92%, not charging
+        assertEquals(92, accepted.packet.right?.percentage)
+        assertFalse(accepted.packet.right?.isCharging ?: true)
+
+        // 0x14 -> 0x58 = 88%, not charging
+        assertEquals(88, accepted.packet.chargingCase?.percentage)
+        assertFalse(accepted.packet.chargingCase?.isCharging ?: true)
+    }
+
+    @Test
+    fun validateHeader_rejectsUnsupportedFlagBytesAndMutatedSignatureBytes() {
+        val unsupportedFlag02 = NoiseBleDecoder.hexStringToByteArray(
+            "02 01 00 06 02 00 03 DF FF 11 3E 12 5C 14 58"
+        )
+        val flag02Check = NoiseBleDecoder.validateHeader(unsupportedFlag02)
+        assertFalse(flag02Check.isValid)
+        assertTrue(flag02Check.reason.contains("flag byte 0x02", ignoreCase = true))
+
+        val unsupportedFlagFF = NoiseBleDecoder.hexStringToByteArray(
+            "FF 01 00 06 02 00 03 DF FF 11 3E 12 5C 14 58"
+        )
+        assertFalse(NoiseBleDecoder.validateHeader(unsupportedFlagFF).isValid)
+
+        val mutatedSignatureByte1 = NoiseBleDecoder.hexStringToByteArray(
+            "00 02 00 06 02 00 03 DF FF 11 3E 12 5C 14 58"
+        )
+        val sig1Check = NoiseBleDecoder.validateHeader(mutatedSignatureByte1)
+        assertFalse(sig1Check.isValid)
+        assertTrue(sig1Check.reason.contains("byte 1", ignoreCase = true))
+
+        val mutatedSignatureByte8 = NoiseBleDecoder.hexStringToByteArray(
+            "01 01 00 06 02 00 03 DF FE 11 3E 12 5C 14 58"
+        )
+        val sig8Check = NoiseBleDecoder.validateHeader(mutatedSignatureByte8)
+        assertFalse(sig8Check.isValid)
+        assertTrue(sig8Check.reason.contains("byte 8", ignoreCase = true))
     }
 
     @Test
@@ -93,7 +154,7 @@ class NoiseBleDecoderTest {
         assertNull(NoiseBleDecoder.decodeServiceData(allUnknown))
 
         val allOutOfRange = NoiseBleDecoder.hexStringToByteArray(
-            "01 01 00 06 02 00 03 DF FF 11 B0 13 C5 14 FE"
+            "00 01 00 06 02 00 03 DF FF 11 B0 13 C5 14 FE"
         )
         val invalidResult = NoiseBleDecoder.decodeServiceDataWithResult(allOutOfRange)
         assertTrue(invalidResult is NoiseBleDecoder.DecodeResult.Rejected)
@@ -132,7 +193,13 @@ class NoiseBleDecoderTest {
     }
 
     @Test
-    fun decodeRawAdvertisement_rejectsFramesWithout0x4351ServiceData() {
+    fun extractFromRawAdvertisement_extracts0x4351ServiceDataAndRejectsMissingUuid() {
+        val raw = NoiseBleDecoder.hexStringToByteArray(CAPTURED_RAW_ADV_HEX)
+        val extracted = NoiseBleDecoder.extractFromRawAdvertisement(raw)
+        assertTrue(extracted.hasServiceUuid0x4351)
+        assertEquals("Noise Air Buds Pro 6", extracted.deviceName)
+        assertEquals(15, extracted.servicePayload0x4351?.size)
+
         // Valid AD structure with a different 16-bit Service UUID (0x180F Battery Service)
         val unrelatedAdv = NoiseBleDecoder.hexStringToByteArray(
             "02 01 06 05 16 0F 18 01 50"
@@ -140,6 +207,43 @@ class NoiseBleDecoderTest {
         val result = NoiseBleDecoder.decodeRawAdvertisementWithResult(unrelatedAdv)
         assertTrue(result is NoiseBleDecoder.DecodeResult.Rejected)
         assertTrue((result as NoiseBleDecoder.DecodeResult.Rejected).reason.contains("0x4351"))
+    }
+
+    @Test
+    fun validateDeviceIdentity_handlesConfiguredMacNameFallbackAndUnrelatedRejection() {
+        val configuredMatch = NoiseBleDecoder.validateDeviceIdentity(
+            configuredMac = "08:12:87:BD:4E:CC",
+            advertisedMac = "08:12:87:bd:4e:cc",
+            advertisedName = null
+        )
+        assertTrue(configuredMatch is NoiseBleDecoder.IdentityValidationResult.Accepted)
+        configuredMatch as NoiseBleDecoder.IdentityValidationResult.Accepted
+        assertEquals(NoiseBleDecoder.IdentityMatchType.CONFIGURED_MAC, configuredMatch.matchType)
+        assertFalse(configuredMatch.macMismatchWithConfigured)
+
+        val rotatingMacMatch = NoiseBleDecoder.validateDeviceIdentity(
+            configuredMac = "08:12:87:BD:4E:CC",
+            advertisedMac = "4A:19:7C:88:11:02",
+            advertisedName = "Noise Air Buds Pro 6"
+        )
+        assertTrue(rotatingMacMatch is NoiseBleDecoder.IdentityValidationResult.Accepted)
+        rotatingMacMatch as NoiseBleDecoder.IdentityValidationResult.Accepted
+        assertEquals(NoiseBleDecoder.IdentityMatchType.DEVICE_NAME_FALLBACK, rotatingMacMatch.matchType)
+        assertTrue(rotatingMacMatch.macMismatchWithConfigured)
+
+        val unrelatedWrongName = NoiseBleDecoder.validateDeviceIdentity(
+            configuredMac = "08:12:87:BD:4E:CC",
+            advertisedMac = "AA:BB:CC:DD:EE:FF",
+            advertisedName = "Some Other Earbuds"
+        )
+        assertTrue(unrelatedWrongName is NoiseBleDecoder.IdentityValidationResult.Rejected)
+
+        val unrelatedBlankName = NoiseBleDecoder.validateDeviceIdentity(
+            configuredMac = "08:12:87:BD:4E:CC",
+            advertisedMac = "AA:BB:CC:DD:EE:FF",
+            advertisedName = null
+        )
+        assertTrue(unrelatedBlankName is NoiseBleDecoder.IdentityValidationResult.Rejected)
     }
 
     @Test

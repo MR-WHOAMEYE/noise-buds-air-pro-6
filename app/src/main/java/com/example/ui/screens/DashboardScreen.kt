@@ -350,6 +350,7 @@ fun DashboardScreen(
 
             val scanFeedbackText = when (val state = uiState.scanState) {
                 is BleScanState.Completed -> state.message
+                is BleScanState.NoValidPacket -> "${state.message} · ${state.rejectionReason}"
                 is BleScanState.Error -> state.message
                 else -> if (persisted.lastRefreshStatus == RefreshOutcomeStatus.NO_FRESH_DATA &&
                     persisted.lastRefreshMessage.isNotBlank()
@@ -360,15 +361,53 @@ fun DashboardScreen(
                 }
             }
 
+            val isScanFailureFeedback = uiState.scanState is BleScanState.NoValidPacket ||
+                uiState.scanState is BleScanState.Error ||
+                (uiState.scanState !is BleScanState.Scanning &&
+                    uiState.scanState !is BleScanState.Completed &&
+                    persisted.lastRefreshStatus == RefreshOutcomeStatus.NO_FRESH_DATA)
+
             if (!scanFeedbackText.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                if (isScanFailureFeedback) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("scan_error_banner"),
+                        shape = RoundedCornerShape(10.dp),
+                        color = NoiseColors.SurfaceContainer,
+                        border = BorderStroke(1.dp, NoiseColors.Outline)
+                    ) {
+                        Text(
+                            text = scanFeedbackText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                .testTag("scan_feedback_text")
+                        )
+                    }
+                } else {
+                    Text(
+                        text = scanFeedbackText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .padding(horizontal = 4.dp)
+                            .testTag("scan_feedback_text")
+                    )
+                }
+            }
+
+            if (persisted.hasMacMismatch) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = scanFeedbackText,
+                    text = "Detected ${persisted.detectedMacAddress} via device name (configured: ${persisted.targetMacAddress}). Update in Settings or BLE Inspector.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
                         .padding(horizontal = 4.dp)
-                        .testTag("scan_feedback_text")
+                        .testTag("dashboard_mac_mismatch_note")
                 )
             }
 

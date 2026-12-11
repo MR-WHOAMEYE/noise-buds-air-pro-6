@@ -71,8 +71,12 @@ class BluetoothConnectionReceiver : BroadcastReceiver() {
                     if (!isTargetDevice) return@launch
                 }
 
-                Log.d(TAG, "Auto-triggering ${prefs.scanDurationSeconds}s passive BLE scan burst ($action)")
-                scanner.startScanBurst(durationSeconds = prefs.scanDurationSeconds)
+                BlePipelineLogger.debug("Auto-triggering ${prefs.scanDurationSeconds}s passive BLE scan burst ($action)")
+                scanner.startScanBurst(
+                    durationSeconds = prefs.scanDurationSeconds,
+                    caller = ScanCaller.AUTO_RECEIVER,
+                    replaceExisting = false
+                )
             } catch (e: Exception) {
                 Log.w(TAG, "Auto-scan trigger skipped: ${e.message}")
             } finally {

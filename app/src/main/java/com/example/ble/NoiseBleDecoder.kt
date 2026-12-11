@@ -3,15 +3,16 @@ package com.example.ble
 /**
  * Pure-Kotlin, unit-testable BLE protocol decoder for Noise Air Buds Pro 6 (Service UUID 0x4351).
  *
- * Protocol specification:
+ * Confirmed Protocol Specification:
  * - 16-bit Service Data UUID: 0x4351 (00004351-0000-1000-8000-00805F9B34FB)
- * - 15-byte payload:
- *   - Bytes 0..8 : Protocol header (01 01 00 06 02 00 03 DF FF)
+ * - 15-byte Service Data payload:
+ *   - Byte 0     : Variable firmware/advertising state flag byte; confirmed values: 0x00 or 0x01
+ *   - Bytes 1..8 : Fixed Noise protocol signature: 01 00 06 02 00 03 DF FF
  *   - Bytes 9..14: Repeating 2-byte [Tag, Value] TLV pairs:
  *     - 0x11          -> Left Earbud
  *     - 0x12 or 0x13  -> Right Earbud
  *     - 0x14          -> Charging Case
- * - Value decoding rules:
+ * - Value decoding rules (strictly unchanged):
  *   - 0xFF              -> Disconnected / unknown (null)
  *   - 0..100            -> Not charging: isCharging = false, percentage = v
  *   - 101..164 (0x65..0xA4) -> Charging / in-case (+0x40 offset): isCharging = true, percentage = v - 0x40
@@ -34,8 +35,42 @@ object NoiseBleDecoder {
     const val MAX_CHARGING_RAW_VALUE: Int = 100 + CHARGING_OFFSET // 164 (0xA4)
     const val UNKNOWN_VALUE: Int = 0xFF
 
-    val HEADER_PREFIX: ByteArray = byteArrayOf(0x01, 0x01, 0x00, 0x06)
-    private const val TLV_START_OFFSET = 9
+    /**
+     * Byte 0 of the 0x4351 service-data payload is a confirmed state/flag byte (0x00 or 0x01).
+     * Bytes 1..8 (01 00 06 02 00 03 DF FF) are fixed across confirmed captures.
+     */
+    val ALLOWED_HEADER_FLAG_BYTES: Set<Int> = setOf(0x00, 0x01)
+    val INVARIANT_HEADER_SUFFIX: ByteArray = byteArrayOf(
+        0x01, 0x00, 0x06, 0x02, 0x00, 0x03, 0xDF.toByte(), 0xFF.toByte()
+    )
+    const val HEADER_LENGTH: Int = 9
+    private const val TLV_START_OFFSET: Int = HEADER_LENGTH
+
+    enum class IdentityMatchType {
+        CONFIGURED_MAC,
+        DEVICE_NAME_FALLBACK
+    }
+
+    sealed interface IdentityValidationResult {
+        data class Accepted(
+            val matchType: IdentityMatchType,
+            val normalizedMac: String,
+            val macMismatchWithConfigured: Boolean,
+            val explanation: String
+        ) : IdentityValidationResult
+
+        data class Rejected(
+            val reason: String,
+            val normalizedMac: String
+        ) : IdentityValidationResult
+    }
+
+    data class HeaderValidationResult(
+        val isValid: Boolean,
+        val flagByte: Int? = null,
+        val headerHex: String = "",
+        val reason: String = ""
+    )
 
     data class ComponentReading(
         val percentage: Int,
@@ -65,19 +100,128 @@ object NoiseBleDecoder {
         val servicePayloadHex: String,
         val rawAdvertisementHex: String,
         val tlvEntries: List<DecodedTlvEntry>,
-        val parsedDeviceName: String? = null
+        val parsedDeviceName: String? = null,
+        val headerFlagByte: Int = 0x01,
+        val headerHex: String = ""
     ) {
         val hasAnyReading: Boolean
             get() = left != null || right != null || chargingCase != null
     }
 
+    data class ExtractedRawAdvertisement(
+        val deviceName: String?,
+        val servicePayload0x4351: ByteArray?,
+        val rawAdvertisementHex: String
+    ) {
+        val hasServiceUuid0x4351: Boolean
+            get() = servicePayload0x4351 != null
+    }
+
     sealed interface DecodeResult {
-        data class Accepted(val packet: DecodedBatteryPacket) : DecodeResult
+        data class Accepted(
+            val packet: DecodedBatteryPacket,
+            val headerResult: HeaderValidationResult
+        ) : DecodeResult
+
         data class Rejected(
             val reason: String,
+            val stageHint: String = "DECODE",
             val servicePayloadHex: String = "",
-            val rawAdvertisementHex: String = ""
+            val rawAdvertisementHex: String = "",
+            val headerResult: HeaderValidationResult? = null
         ) : DecodeResult
+    }
+
+    /**
+     * Validates that the 9-byte protocol header matches one of the confirmed Noise 0x4351
+     * header variants:
+     * - Byte 0 in {0x00, 0x01}
+     * - Bytes 1..8 equal [01 00 06 02 00 03 DF FF]
+     */
+    fun validateHeader(serviceData: ByteArray): HeaderValidationResult {
+        if (serviceData.size < HEADER_LENGTH) {
+            return HeaderValidationResult(
+                isValid = false,
+                headerHex = serviceData.toHexString(),
+                reason = "Header too short (${serviceData.size} bytes, expected at least $HEADER_LENGTH)"
+            )
+        }
+
+        val flagByte = serviceData[0].toInt() and 0xFF
+        val headerHex = serviceData.copyOfRange(0, HEADER_LENGTH).toHexString()
+
+        if (flagByte !in ALLOWED_HEADER_FLAG_BYTES) {
+            return HeaderValidationResult(
+                isValid = false,
+                flagByte = flagByte,
+                headerHex = headerHex,
+                reason = "Unsupported protocol header flag byte 0x%02X (confirmed: 0x00 or 0x01)".format(flagByte)
+            )
+        }
+
+        for (i in INVARIANT_HEADER_SUFFIX.indices) {
+            val actual = serviceData[i + 1]
+            val expected = INVARIANT_HEADER_SUFFIX[i]
+            if (actual != expected) {
+                return HeaderValidationResult(
+                    isValid = false,
+                    flagByte = flagByte,
+                    headerHex = headerHex,
+                    reason = "Header signature mismatch at byte ${i + 1} (got 0x%02X, expected 0x%02X)"
+                        .format(actual.toInt() and 0xFF, expected.toInt() and 0xFF)
+                )
+            }
+        }
+
+        return HeaderValidationResult(
+            isValid = true,
+            flagByte = flagByte,
+            headerHex = headerHex,
+            reason = "Valid 0x4351 header (flag=0x%02X)".format(flagByte)
+        )
+    }
+
+    /**
+     * Validates device identity in application code instead of relying on hardware MAC filters.
+     * Accepts when [advertisedMac] matches [configuredMac] OR [advertisedName] matches
+     * [DEFAULT_DEVICE_NAME] ("Noise Air Buds Pro 6"). Never accepts unrelated devices.
+     */
+    fun validateDeviceIdentity(
+        configuredMac: String,
+        advertisedMac: String,
+        advertisedName: String?
+    ): IdentityValidationResult {
+        val normAdvMac = advertisedMac.trim().uppercase()
+        val normCfgMac = configuredMac.trim().uppercase()
+        val trimmedName = advertisedName?.trim().orEmpty()
+
+        val macMatches = isValidMacAddress(normAdvMac) &&
+            isValidMacAddress(normCfgMac) &&
+            normAdvMac.equals(normCfgMac, ignoreCase = true)
+
+        if (macMatches) {
+            return IdentityValidationResult.Accepted(
+                matchType = IdentityMatchType.CONFIGURED_MAC,
+                normalizedMac = normAdvMac,
+                macMismatchWithConfigured = false,
+                explanation = "Matched configured MAC $normCfgMac"
+            )
+        }
+
+        val nameMatches = trimmedName.equals(DEFAULT_DEVICE_NAME, ignoreCase = true)
+        if (nameMatches && isValidMacAddress(normAdvMac)) {
+            return IdentityValidationResult.Accepted(
+                matchType = IdentityMatchType.DEVICE_NAME_FALLBACK,
+                normalizedMac = normAdvMac,
+                macMismatchWithConfigured = true,
+                explanation = "Matched '$DEFAULT_DEVICE_NAME' on rotating/alternate MAC $normAdvMac (configured: $normCfgMac)"
+            )
+        }
+
+        return IdentityValidationResult.Rejected(
+            reason = "Identity mismatch: MAC ${normAdvMac.ifBlank { "UNKNOWN" }} != configured $normCfgMac and name '${trimmedName.ifBlank { "NONE" }}' != '$DEFAULT_DEVICE_NAME'",
+            normalizedMac = normAdvMac
+        )
     }
 
     /**
@@ -97,7 +241,7 @@ object NoiseBleDecoder {
 
     /**
      * Decodes the Service Data payload associated with 16-bit UUID 0x4351, returning an explicit
-     * [DecodeResult.Accepted] or [DecodeResult.Rejected] with the rejection reason.
+     * [DecodeResult.Accepted] or [DecodeResult.Rejected] with header and TLV diagnostics.
      */
     fun decodeServiceDataWithResult(
         serviceData: ByteArray,
@@ -108,17 +252,24 @@ object NoiseBleDecoder {
         val rawHex = rawAdvertisementBytes?.toHexString() ?: serviceHex
 
         if (serviceData.size < TLV_START_OFFSET + 2) {
+            val headerCheck = validateHeader(serviceData)
             return DecodeResult.Rejected(
                 reason = "Service data payload too short (${serviceData.size} bytes, minimum ${TLV_START_OFFSET + 2})",
+                stageHint = if (serviceData.size < HEADER_LENGTH) "HEADER" else "TLV",
                 servicePayloadHex = serviceHex,
-                rawAdvertisementHex = rawHex
+                rawAdvertisementHex = rawHex,
+                headerResult = headerCheck
             )
         }
-        if (!matchesHeaderPrefix(serviceData)) {
+
+        val headerCheck = validateHeader(serviceData)
+        if (!headerCheck.isValid) {
             return DecodeResult.Rejected(
-                reason = "Protocol header prefix mismatch (expected 01 01 00 06)",
+                reason = headerCheck.reason,
+                stageHint = "HEADER",
                 servicePayloadHex = serviceHex,
-                rawAdvertisementHex = rawHex
+                rawAdvertisementHex = rawHex,
+                headerResult = headerCheck
             )
         }
 
@@ -175,18 +326,22 @@ object NoiseBleDecoder {
             servicePayloadHex = serviceHex,
             rawAdvertisementHex = rawHex,
             tlvEntries = tlvList,
-            parsedDeviceName = parsedDeviceName
+            parsedDeviceName = parsedDeviceName,
+            headerFlagByte = headerCheck.flagByte ?: 0x01,
+            headerHex = headerCheck.headerHex
         )
 
         if (!packet.hasAnyReading) {
             return DecodeResult.Rejected(
                 reason = "No valid battery TLV readings (all components 0xFF, missing, or out-of-range)",
+                stageHint = "TLV",
                 servicePayloadHex = serviceHex,
-                rawAdvertisementHex = rawHex
+                rawAdvertisementHex = rawHex,
+                headerResult = headerCheck
             )
         }
 
-        return DecodeResult.Accepted(packet)
+        return DecodeResult.Accepted(packet = packet, headerResult = headerCheck)
     }
 
     /**
@@ -201,12 +356,16 @@ object NoiseBleDecoder {
             ?.packet
 
     /**
-     * Parses a complete raw BLE advertising packet by walking AD structures to extract
-     * Local Name (0x08/0x09) and 16-bit Service Data (0x16) for UUID 0x4351 (little-endian 51 43).
+     * Extracts Local Name (0x08/0x09) and 16-bit Service Data (0x16) for UUID 0x4351 from raw
+     * BLE advertising bytes without requiring Android ScanRecord wrapper APIs.
      */
-    fun decodeRawAdvertisementWithResult(rawBytes: ByteArray): DecodeResult {
+    fun extractFromRawAdvertisement(rawBytes: ByteArray): ExtractedRawAdvertisement {
         if (rawBytes.isEmpty()) {
-            return DecodeResult.Rejected(reason = "Empty raw BLE advertisement")
+            return ExtractedRawAdvertisement(
+                deviceName = null,
+                servicePayload0x4351 = null,
+                rawAdvertisementHex = ""
+            )
         }
 
         val rawHex = rawBytes.toHexString()
@@ -245,15 +404,32 @@ object NoiseBleDecoder {
             index = end
         }
 
-        val payload = servicePayload ?: return DecodeResult.Rejected(
-            reason = "Service Data UUID 0x4351 not present in advertisement",
+        return ExtractedRawAdvertisement(
+            deviceName = deviceName,
+            servicePayload0x4351 = servicePayload,
             rawAdvertisementHex = rawHex
+        )
+    }
+
+    /**
+     * Parses a complete raw BLE advertising packet by extracting 0x4351 Service Data and Local Name.
+     */
+    fun decodeRawAdvertisementWithResult(rawBytes: ByteArray): DecodeResult {
+        if (rawBytes.isEmpty()) {
+            return DecodeResult.Rejected(reason = "Empty raw BLE advertisement", stageHint = "UUID")
+        }
+
+        val extracted = extractFromRawAdvertisement(rawBytes)
+        val payload = extracted.servicePayload0x4351 ?: return DecodeResult.Rejected(
+            reason = "Service Data UUID 0x4351 not present in advertisement",
+            stageHint = "UUID",
+            rawAdvertisementHex = extracted.rawAdvertisementHex
         )
 
         return decodeServiceDataWithResult(
             serviceData = payload,
             rawAdvertisementBytes = rawBytes,
-            parsedDeviceName = deviceName
+            parsedDeviceName = extracted.deviceName
         )
     }
 
@@ -263,13 +439,7 @@ object NoiseBleDecoder {
     fun decodeRawAdvertisement(rawBytes: ByteArray): DecodedBatteryPacket? =
         (decodeRawAdvertisementWithResult(rawBytes) as? DecodeResult.Accepted)?.packet
 
-    fun matchesHeaderPrefix(serviceData: ByteArray): Boolean {
-        if (serviceData.size < HEADER_PREFIX.size) return false
-        for (i in HEADER_PREFIX.indices) {
-            if (serviceData[i] != HEADER_PREFIX[i]) return false
-        }
-        return true
-    }
+    fun matchesHeaderPrefix(serviceData: ByteArray): Boolean = validateHeader(serviceData).isValid
 
     fun hexStringToByteArray(hex: String): ByteArray {
         val cleaned = hex.replace(Regex("[^0-9A-Fa-f]"), "")

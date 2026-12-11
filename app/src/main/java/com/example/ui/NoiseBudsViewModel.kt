@@ -4,10 +4,14 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ble.BatteryMonitorService
+import com.example.ble.BleDiagnosticsSnapshot
+import com.example.ble.BleDiagnosticsTracker
+import com.example.ble.BlePipelineLogger
 import com.example.ble.BleScanState
 import com.example.ble.DiscoveredNoiseDevice
 import com.example.ble.NoiseBleDecoder
 import com.example.ble.NoiseBleScannerManager
+import com.example.ble.ScanCaller
 import com.example.data.BatteryRepository
 import com.example.data.PersistedBudsState
 import com.example.data.ReadingFreshness
@@ -25,6 +29,7 @@ data class NoiseBudsUiState(
     val persisted: PersistedBudsState = PersistedBudsState(),
     val scanState: BleScanState = BleScanState.Idle,
     val discoveredDevices: List<DiscoveredNoiseDevice> = emptyList(),
+    val diagnostics: BleDiagnosticsSnapshot = BleDiagnosticsSnapshot(),
     val hasBlePermissions: Boolean = false,
     val isBluetoothEnabled: Boolean = false,
     val nowMillis: Long = System.currentTimeMillis()
@@ -53,10 +58,14 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
     private val appContext = application.applicationContext
     private val repository = BatteryRepository.getInstance(appContext)
     private val scannerManager = NoiseBleScannerManager.getInstance(appContext)
+    private val diagnosticsTracker = BleDiagnosticsTracker.shared
 
     private val _hasBlePermissions = MutableStateFlow(scannerManager.hasBleScanPermissions())
     private val _isBluetoothEnabled = MutableStateFlow(scannerManager.isBluetoothEnabled())
     private val _clockMillis = MutableStateFlow(System.currentTimeMillis())
+
+    @Volatile
+    private var lastReportedUiSyncTs: Long = 0L
 
     private val systemStatusFlow = combine(
         _hasBlePermissions,
@@ -70,12 +79,30 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
         repository.stateFlow,
         scannerManager.scanState,
         scannerManager.discoveredDevices,
+        diagnosticsTracker.snapshot,
         systemStatusFlow
-    ) { persisted, scan, discovered, sys ->
+    ) { persisted, scan, discovered, diag, sys ->
+        if (persisted.liveSessionSyncedAt > 0L && persisted.liveSessionSyncedAt != lastReportedUiSyncTs) {
+            lastReportedUiSyncTs = persisted.liveSessionSyncedAt
+            val freshness = persisted.overallFreshness(sys.nowMillis, requireLiveSession = true)
+            val uiDetail = "L=${persisted.leftPercent ?: "--"}%, " +
+                "R=${persisted.rightPercent ?: "--"}%, " +
+                "Case=${persisted.casePercent ?: "--"}% ($freshness)"
+            diagnosticsTracker.recordUiStateUpdated(uiDetail, sys.nowMillis)
+            BlePipelineLogger.logUiUpdated(
+                leftPercent = persisted.leftPercent,
+                rightPercent = persisted.rightPercent,
+                casePercent = persisted.casePercent,
+                freshness = freshness.name,
+                updatedAtMs = sys.nowMillis
+            )
+        }
+
         NoiseBudsUiState(
             persisted = persisted,
             scanState = scan,
             discoveredDevices = discovered,
+            diagnostics = diag,
             hasBlePermissions = sys.hasPermissions,
             isBluetoothEnabled = sys.btEnabled,
             nowMillis = sys.nowMillis
@@ -108,14 +135,27 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
         _clockMillis.value = System.currentTimeMillis()
     }
 
-    fun startScanBurst(durationSeconds: Int? = null) {
+    fun startScanBurst(
+        durationSeconds: Int? = null,
+        caller: ScanCaller = ScanCaller.DASHBOARD
+    ) {
         refreshSystemStatus()
-        scannerManager.startScanBurst(durationSeconds = durationSeconds, discoveryMode = false)
+        scannerManager.startScanBurst(
+            durationSeconds = durationSeconds,
+            discoveryMode = false,
+            caller = caller,
+            replaceExisting = true
+        )
     }
 
     fun startDiscoveryScan(durationSeconds: Int? = null) {
         refreshSystemStatus()
-        scannerManager.startScanBurst(durationSeconds = durationSeconds, discoveryMode = true)
+        scannerManager.startScanBurst(
+            durationSeconds = durationSeconds,
+            discoveryMode = true,
+            caller = ScanCaller.DISCOVERY,
+            replaceExisting = true
+        )
     }
 
     fun stopScan() {
@@ -140,6 +180,14 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
             WidgetUpdater.refreshAll(appContext)
         }
         return true
+    }
+
+    fun adoptDetectedMacAddress() {
+        viewModelScope.launch {
+            if (repository.adoptDetectedMacAsTarget()) {
+                WidgetUpdater.refreshAll(appContext)
+            }
+        }
     }
 
     fun setSwapLeftRight(enabled: Boolean) {
@@ -178,13 +226,15 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun clearCachedTelemetry() {
         viewModelScope.launch {
+            lastReportedUiSyncTs = 0L
             repository.clearCachedTelemetry()
+            diagnosticsTracker.clear()
             WidgetUpdater.refreshAll(appContext)
         }
     }
 
     override fun onCleared() {
-        scannerManager.stopScan()
+        scannerManager.stopUiScans()
         super.onCleared()
     }
 

@@ -64,6 +64,7 @@ fun SettingsScreen(
     uiState: NoiseBudsUiState,
     contentPadding: PaddingValues,
     onUpdateMacAddress: (String) -> Boolean,
+    onAdoptDetectedMac: () -> Unit,
     onSwapLeftRightChange: (Boolean) -> Unit,
     onBackgroundMonitoringChange: (Boolean) -> Unit,
     onAutoScanChange: (Boolean) -> Unit,
@@ -106,17 +107,69 @@ fun SettingsScreen(
             SettingsGroupCard {
                 SettingsInfoRow(
                     title = stringResource(R.string.settings_device_name),
-                    subtitle = "Service UUID 0x4351",
+                    subtitle = "Filter UUID 0x4351 · Configured MAC or device name",
                     trailingText = "BLE"
                 )
                 SettingsDivider()
                 SettingsClickableRow(
                     title = stringResource(R.string.settings_device_address),
-                    subtitle = persisted.targetMacAddress,
+                    subtitle = if (persisted.hasMacMismatch) {
+                        "Configured: ${persisted.targetMacAddress} · Detected: ${persisted.detectedMacAddress}"
+                    } else {
+                        persisted.targetMacAddress
+                    },
                     isMonoSubtitle = true,
                     onClick = { showMacDialog = true },
                     testTag = "settings_edit_mac_row"
                 )
+                if (persisted.hasMacMismatch) {
+                    SettingsDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp)
+                        ) {
+                            Text(
+                                text = "Rotating BLE address detected",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "Earbuds advertised as ${persisted.detectedMacAddress} via 'Noise Air Buds Pro 6' name match.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(NoiseColors.SurfaceContainerHigh)
+                                .border(1.dp, NoiseColors.Outline, RoundedCornerShape(10.dp))
+                                .clickable {
+                                    NoiseHaptics.confirm(view)
+                                    onAdoptDetectedMac()
+                                }
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                                .testTag("adopt_detected_mac_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "USE DETECTED",
+                                style = MonoSmallStyle,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(20.dp))
@@ -355,7 +408,7 @@ private fun EditMacAddressDialog(
         text = {
             Column {
                 Text(
-                    text = "Used alongside Service UUID 0x4351 to filter your Noise Air Buds Pro 6.",
+                    text = "Scans filter on Service UUID 0x4351 and accept either this MAC or the 'Noise Air Buds Pro 6' device name when earbuds rotate addresses.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

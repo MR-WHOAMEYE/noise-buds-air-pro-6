@@ -70,6 +70,7 @@ data class PersistedBudsState(
     val lastSyncedAt: Long = 0L,
     val deviceName: String = NoiseBleDecoder.DEFAULT_DEVICE_NAME,
     val detectedMacAddress: String = "",
+    val identityMatchType: String = "",
     val lastRssi: Int? = null,
     val lastServicePayloadHex: String = "",
     val lastRawAdvertisementHex: String = "",
@@ -111,6 +112,11 @@ data class PersistedBudsState(
 
     val hasLiveReadingInSession: Boolean
         get() = liveSessionSyncedAt > 0L
+
+    val hasMacMismatch: Boolean
+        get() = detectedMacAddress.isNotBlank() &&
+            NoiseBleDecoder.isValidMacAddress(detectedMacAddress) &&
+            !detectedMacAddress.equals(targetMacAddress.trim(), ignoreCase = true)
 
     fun componentFreshness(
         percentage: Int?,
@@ -181,6 +187,7 @@ private class DataStoreTelemetryStore(
         val LAST_SYNCED_AT = longPreferencesKey("last_synced_at")
         val DEVICE_NAME = stringPreferencesKey("device_name")
         val DETECTED_MAC = stringPreferencesKey("detected_mac")
+        val IDENTITY_MATCH_TYPE = stringPreferencesKey("identity_match_type")
         val LAST_RSSI = intPreferencesKey("last_rssi")
         val LAST_SERVICE_HEX = stringPreferencesKey("last_service_hex")
         val LAST_RAW_ADV_HEX = stringPreferencesKey("last_raw_adv_hex")
@@ -228,6 +235,7 @@ private class DataStoreTelemetryStore(
             lastSyncedAt = prefs[Keys.LAST_SYNCED_AT] ?: 0L,
             deviceName = prefs[Keys.DEVICE_NAME] ?: NoiseBleDecoder.DEFAULT_DEVICE_NAME,
             detectedMacAddress = prefs[Keys.DETECTED_MAC] ?: "",
+            identityMatchType = prefs[Keys.IDENTITY_MATCH_TYPE] ?: "",
             lastRssi = prefs[Keys.LAST_RSSI],
             lastServicePayloadHex = prefs[Keys.LAST_SERVICE_HEX] ?: "",
             lastRawAdvertisementHex = prefs[Keys.LAST_RAW_ADV_HEX] ?: "",
@@ -283,6 +291,11 @@ private class DataStoreTelemetryStore(
             prefs[Keys.DETECTED_MAC] = state.detectedMacAddress
         } else {
             prefs.remove(Keys.DETECTED_MAC)
+        }
+        if (state.identityMatchType.isNotBlank()) {
+            prefs[Keys.IDENTITY_MATCH_TYPE] = state.identityMatchType
+        } else {
+            prefs.remove(Keys.IDENTITY_MATCH_TYPE)
         }
         setOrRemove(prefs, Keys.LAST_RSSI, state.lastRssi)
 
@@ -349,19 +362,18 @@ class BatteryRepository internal constructor(
     /**
      * Persists a decoded BLE telemetry packet ONLY when:
      * 1. [packet.hasAnyReading] is true (never commits empty/all-0xFF frames), AND
-     * 2. [macAddress] matches the configured [PersistedBudsState.targetMacAddress].
+     * 2. Device identity passes validation against configured MAC or exact "Noise Air Buds Pro 6" name.
      *
      * Missing components in [packet] preserve their previous cached values and original timestamps
      * (never invented or overwritten with 0%).
-     *
-     * @return true if the packet was validated and persisted, false if rejected.
      */
     suspend fun saveDecodedPacket(
         packet: NoiseBleDecoder.DecodedBatteryPacket,
         macAddress: String,
         deviceName: String?,
         rssi: Int?,
-        timestampMillis: Long = System.currentTimeMillis()
+        timestampMillis: Long = System.currentTimeMillis(),
+        identityMatch: NoiseBleDecoder.IdentityValidationResult.Accepted? = null
     ): Boolean {
         if (!packet.hasAnyReading) {
             BlePipelineLogger.warn("repo_reject reason=\"Packet contains no valid battery readings\" mac=$macAddress")
@@ -376,14 +388,18 @@ class BatteryRepository internal constructor(
 
         var committed = false
         store.update { current ->
-            val configuredMac = current.targetMacAddress.trim().uppercase()
-            if (!NoiseBleDecoder.isValidMacAddress(configuredMac) ||
-                !normalizedMac.equals(configuredMac, ignoreCase = true)
-            ) {
-                BlePipelineLogger.warn(
-                    "repo_reject reason=\"MAC mismatch (received=$normalizedMac, configured=$configuredMac)\" mac=$normalizedMac"
+            val validatedIdentity = identityMatch ?: when (
+                val check = NoiseBleDecoder.validateDeviceIdentity(
+                    configuredMac = current.targetMacAddress,
+                    advertisedMac = normalizedMac,
+                    advertisedName = deviceName ?: packet.parsedDeviceName
                 )
-                return@update current
+            ) {
+                is NoiseBleDecoder.IdentityValidationResult.Accepted -> check
+                is NoiseBleDecoder.IdentityValidationResult.Rejected -> {
+                    BlePipelineLogger.warn("repo_reject reason=\"${check.reason}\" mac=$normalizedMac")
+                    return@update current
+                }
             }
 
             val updatedHistory = packet.chargingCase?.let { c ->
@@ -413,7 +429,8 @@ class BatteryRepository internal constructor(
                 caseUpdatedAt = if (packet.chargingCase != null) timestampMillis else current.caseUpdatedAt,
                 lastSyncedAt = timestampMillis,
                 deviceName = deviceName?.takeIf { it.isNotBlank() } ?: current.deviceName,
-                detectedMacAddress = normalizedMac,
+                detectedMacAddress = validatedIdentity.normalizedMac,
+                identityMatchType = validatedIdentity.matchType.name,
                 lastRssi = rssi ?: current.lastRssi,
                 lastServicePayloadHex = packet.servicePayloadHex,
                 lastRawAdvertisementHex = packet.rawAdvertisementHex,
@@ -456,17 +473,36 @@ class BatteryRepository internal constructor(
     }
 
     /**
-     * Updates the configured target earbuds MAC. If switching to a different MAC address, clears
-     * stale telemetry from the previous device so values are never misattributed.
+     * Adopts the currently detected rotating/alternate earbuds MAC address as the new saved
+     * [PersistedBudsState.targetMacAddress] while keeping the already verified battery readings.
+     */
+    suspend fun adoptDetectedMacAsTarget(): Boolean {
+        var adopted = false
+        store.update { current ->
+            val detected = current.detectedMacAddress.trim().uppercase()
+            if (!NoiseBleDecoder.isValidMacAddress(detected)) return@update current
+            adopted = true
+            current.copy(
+                targetMacAddress = detected,
+                identityMatchType = NoiseBleDecoder.IdentityMatchType.CONFIGURED_MAC.name
+            )
+        }
+        return adopted
+    }
+
+    /**
+     * Updates the configured target earbuds MAC. If switching to a different MAC address than the
+     * last detected device, clears stale telemetry so values are never misattributed.
      */
     suspend fun setTargetMacAddress(mac: String) {
         val normalized = mac.trim().uppercase()
         if (!NoiseBleDecoder.isValidMacAddress(normalized)) return
-        var macChanged = false
+        var clearedOldData = false
         store.update { current ->
+            val matchesDetected = current.detectedMacAddress.equals(normalized, ignoreCase = true)
             val changed = !current.targetMacAddress.equals(normalized, ignoreCase = true)
-            macChanged = changed
-            if (changed) {
+            if (changed && !matchesDetected) {
+                clearedOldData = true
                 current.copy(
                     targetMacAddress = normalized,
                     rawLeftPercent = null,
@@ -480,6 +516,7 @@ class BatteryRepository internal constructor(
                     caseUpdatedAt = 0L,
                     lastSyncedAt = 0L,
                     detectedMacAddress = "",
+                    identityMatchType = "",
                     lastRssi = null,
                     lastServicePayloadHex = "",
                     lastRawAdvertisementHex = "",
@@ -489,10 +526,17 @@ class BatteryRepository internal constructor(
                     lastRefreshAt = 0L
                 )
             } else {
-                current.copy(targetMacAddress = normalized)
+                current.copy(
+                    targetMacAddress = normalized,
+                    identityMatchType = if (matchesDetected) {
+                        NoiseBleDecoder.IdentityMatchType.CONFIGURED_MAC.name
+                    } else {
+                        current.identityMatchType
+                    }
+                )
             }
         }
-        if (macChanged) {
+        if (clearedOldData) {
             _liveSessionSyncedAt.value = 0L
         }
     }
@@ -528,6 +572,7 @@ class BatteryRepository internal constructor(
                 caseUpdatedAt = 0L,
                 lastSyncedAt = 0L,
                 detectedMacAddress = "",
+                identityMatchType = "",
                 lastRssi = null,
                 lastServicePayloadHex = "",
                 lastRawAdvertisementHex = "",
