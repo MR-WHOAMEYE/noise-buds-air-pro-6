@@ -84,6 +84,9 @@ import com.example.ui.screens.SplashScreen
 import com.example.ui.screens.WelcomeScreen
 import com.example.ui.theme.NoiseBudsTheme
 import com.example.ui.theme.NoiseColors
+import com.example.updater.UpdateManager
+import com.example.updater.UpdateNotificationHelper
+import com.example.updater.ui.UpdateScreen
 
 object NoiseRoutes {
     const val SPLASH = "splash"
@@ -96,6 +99,7 @@ object NoiseRoutes {
     const val EARBUD_DETAIL = "earbud_detail/{side}"
     const val CASE_DETAIL = "case_detail"
     const val BLE_INSPECTOR = "ble_inspector"
+    const val UPDATES = "updates"
 
     fun earbudDetail(side: String) = "earbud_detail/$side"
 }
@@ -107,9 +111,14 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(Color.BLACK),
             navigationBarStyle = SystemBarStyle.dark(Color.BLACK)
         )
+        UpdateManager.getInstance(applicationContext).scheduleStartupCheckIfEnabled()
+        val openUpdatesFromIntent = intent?.getBooleanExtra(
+            UpdateNotificationHelper.EXTRA_OPEN_UPDATES,
+            false
+        ) ?: false
         setContent {
             NoiseBudsTheme {
-                NoiseBudsApp()
+                NoiseBudsApp(openUpdatesOnLaunch = openUpdatesFromIntent)
             }
         }
     }
@@ -117,6 +126,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun NoiseBudsApp(
+    openUpdatesOnLaunch: Boolean = false,
     viewModel: NoiseBudsViewModel = viewModel()
 ) {
     val navController = rememberNavController()
@@ -204,10 +214,10 @@ fun NoiseBudsApp(
             composable(NoiseRoutes.SPLASH) {
                 SplashScreen(
                     onFinished = {
-                        val nextRoute = if (uiState.persisted.onboardingCompleted) {
-                            NoiseRoutes.HOME
-                        } else {
-                            NoiseRoutes.WELCOME
+                        val nextRoute = when {
+                            openUpdatesOnLaunch -> NoiseRoutes.UPDATES
+                            uiState.persisted.onboardingCompleted -> NoiseRoutes.HOME
+                            else -> NoiseRoutes.WELCOME
                         }
                         navController.navigate(nextRoute) {
                             popUpTo(NoiseRoutes.SPLASH) { inclusive = true }
@@ -329,7 +339,15 @@ fun NoiseBudsApp(
                     onAutoScanChange = { viewModel.setAutoScanEnabled(it) },
                     onScanDurationChange = { viewModel.setScanDurationSeconds(it) },
                     onOpenBleInspector = { navController.navigate(NoiseRoutes.BLE_INSPECTOR) },
+                    onOpenAppUpdates = { navController.navigate(NoiseRoutes.UPDATES) },
                     onClearCachedData = { viewModel.clearCachedTelemetry() }
+                )
+            }
+
+            // APP UPDATES SCREEN (GitHub Releases Self-Updater)
+            composable(NoiseRoutes.UPDATES) {
+                UpdateScreen(
+                    onBack = { navController.popBackStack() }
                 )
             }
 

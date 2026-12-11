@@ -69,6 +69,7 @@ fun SettingsScreen(
     onAutoScanChange: (Boolean) -> Unit,
     onScanDurationChange: (Int) -> Unit,
     onOpenBleInspector: () -> Unit,
+    onOpenAppUpdates: () -> Unit,
     onClearCachedData: () -> Unit
 ) {
     val scrollState = rememberScrollState()
@@ -242,6 +243,14 @@ fun SettingsScreen(
             // SECTION 5: ABOUT
             SettingsSectionLabel(stringResource(R.string.settings_section_about))
             SettingsGroupCard {
+                SettingsClickableRow(
+                    title = "App Updates",
+                    subtitle = "GitHub Releases · v${BuildConfig.VERSION_NAME}",
+                    isMonoSubtitle = true,
+                    onClick = onOpenAppUpdates,
+                    testTag = "settings_app_updates_row"
+                )
+                SettingsDivider()
                 SettingsInfoRow(
                     title = stringResource(R.string.settings_app_version),
                     subtitle = "Noise Buds Monochrome",

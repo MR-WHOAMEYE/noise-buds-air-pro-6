@@ -1,4 +1,4 @@
-name: Android CI & Release APK
+name: Android CI & Auto-Versioned Release APK
 
 on:
   push:
@@ -12,27 +12,34 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional GitHub Release tag (e.g. v1.0.0). Leave empty for CI build only.'
+        description: 'Optional explicit tag (e.g. v1.0.5). Leave blank to auto-increment.'
         required: false
         default: ''
+      prerelease:
+        description: 'Publish as prerelease (nightly/beta channel)?'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   build-and-release:
-    name: Test, Build APK & Publish Release
+    name: Test, Auto-Version, Build APK & Publish Release
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout repository with full git tags
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -62,29 +69,93 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest
+      - name: Compute semantic version & release metadata
+        id: version
+        run: |
+          REPO_OWNER="${GITHUB_REPOSITORY_OWNER}"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          COMMIT_MSG="$(git log -1 --pretty=%B)"
 
-      - name: Prepare signing mode and version tag
-        id: build_meta
+          SHOULD_RELEASE="false"
+          IS_PRERELEASE="false"
+          CREATE_TAG="false"
+
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            SHOULD_RELEASE="true"
+            if [[ "$TAG" == *-* ]]; then
+              IS_PRERELEASE="true"
+            fi
+          elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+            [[ "$TAG" == v* ]] || TAG="v${TAG}"
+            SHOULD_RELEASE="true"
+            CREATE_TAG="true"
+            IS_PRERELEASE="${{ github.event.inputs.prerelease }}"
+          elif [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
+            if [[ "$COMMIT_MSG" == *"[skip release]"* ]]; then
+              LATEST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)"
+              TAG="${LATEST_TAG:-v1.0.0}"
+              SHOULD_RELEASE="false"
+            else
+              LATEST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)"
+              if [[ -z "$LATEST_TAG" ]]; then
+                TAG="v1.0.1"
+              else
+                BASE="${LATEST_TAG#v}"
+                BASE_CORE="${BASE%%-*}"
+                IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE_CORE"
+                PATCH="${PATCH:-0}"
+                NEXT_PATCH=$((PATCH + 1))
+                TAG="v${MAJOR}.${MINOR}.${NEXT_PATCH}"
+              fi
+              SHOULD_RELEASE="true"
+              CREATE_TAG="true"
+            fi
+          else
+            # Pull request build
+            LATEST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)"
+            TAG="${LATEST_TAG:-v1.0.0}-pr.${{ github.run_number }}"
+            SHOULD_RELEASE="false"
+          fi
+
+          CLEAN_VER="${TAG#v}"
+          CORE_VER="${CLEAN_VER%%-*}"
+          IFS='.' read -r V_MAJ V_MIN V_PAT <<< "$CORE_VER"
+          V_MAJ="${V_MAJ:-1}"
+          V_MIN="${V_MIN:-0}"
+          V_PAT="${V_PAT:-0}"
+          VERSION_CODE=$((V_MAJ * 10000 + V_MIN * 100 + V_PAT))
+          if [[ "$VERSION_CODE" -lt 1 ]]; then
+            VERSION_CODE=1
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "create_tag=${CREATE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "repo_owner=${REPO_OWNER}" >> "$GITHUB_OUTPUT"
+          echo "repo_name=${REPO_NAME}" >> "$GITHUB_OUTPUT"
+
+          echo "Resolved version: tag=${TAG}, versionName=${CLEAN_VER}, versionCode=${VERSION_CODE}, release=${SHOULD_RELEASE}"
+
+      - name: Run unit & Robolectric tests
+        run: |
+          ./gradlew :app:testDebugUnitTest \
+            -PappVersionName="${{ steps.version.outputs.version_name }}" \
+            -PappVersionCode="${{ steps.version.outputs.version_code }}" \
+            -PgithubOwner="${{ steps.version.outputs.repo_owner }}" \
+            -PgithubRepo="${{ steps.version.outputs.repo_name }}"
+
+      - name: Prepare signing configuration
+        id: signing
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-            IS_RELEASE="true"
-          elif [[ -n "${{ github.event.inputs.release_tag }}" ]]; then
-            TAG="${{ github.event.inputs.release_tag }}"
-            IS_RELEASE="true"
-          else
-            TAG="ci-${GITHUB_SHA::7}"
-            IS_RELEASE="false"
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "is_release=${IS_RELEASE}" >> "$GITHUB_OUTPUT"
-
           if [[ -n "$KEYSTORE_BASE64" && -n "$STORE_PASSWORD" && -n "$KEY_PASSWORD" ]]; then
             echo "$KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
             echo "signed_release=true" >> "$GITHUB_OUTPUT"
@@ -93,24 +164,32 @@ jobs:
           fi
 
       - name: Build signed Release APK
-        if: steps.build_meta.outputs.signed_release == 'true'
+        if: steps.signing.outputs.signed_release == 'true'
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          ./gradlew :app:assembleRelease
+          ./gradlew :app:assembleRelease \
+            -PappVersionName="${{ steps.version.outputs.version_name }}" \
+            -PappVersionCode="${{ steps.version.outputs.version_code }}" \
+            -PgithubOwner="${{ steps.version.outputs.repo_owner }}" \
+            -PgithubRepo="${{ steps.version.outputs.repo_name }}"
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk \
-            "dist/NoiseBuds-${{ steps.build_meta.outputs.tag }}-release.apk"
+            "dist/NoiseBuds-${{ steps.version.outputs.tag }}-universal-release.apk"
 
       - name: Build Debug APK (fallback when release signing secrets are not set)
-        if: steps.build_meta.outputs.signed_release != 'true'
+        if: steps.signing.outputs.signed_release != 'true'
         run: |
-          ./gradlew :app:assembleDebug
+          ./gradlew :app:assembleDebug \
+            -PappVersionName="${{ steps.version.outputs.version_name }}" \
+            -PappVersionCode="${{ steps.version.outputs.version_code }}" \
+            -PgithubOwner="${{ steps.version.outputs.repo_owner }}" \
+            -PgithubRepo="${{ steps.version.outputs.repo_name }}"
           mkdir -p dist
           cp app/build/outputs/apk/debug/app-debug.apk \
-            "dist/NoiseBuds-${{ steps.build_meta.outputs.tag }}-debug.apk"
+            "dist/NoiseBuds-${{ steps.version.outputs.tag }}-universal-debug.apk"
 
       - name: Generate SHA-256 checksum
         run: |
@@ -120,16 +199,27 @@ jobs:
       - name: Upload APK build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: noise-buds-apk-${{ steps.build_meta.outputs.tag }}
+          name: noise-buds-apk-${{ steps.version.outputs.tag }}
           path: dist/*
           retention-days: 30
 
+      - name: Create & push auto-incremented git tag
+        if: steps.version.outputs.should_release == 'true' && steps.version.outputs.create_tag == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git rev-parse "${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
+            git tag -a "${{ steps.version.outputs.tag }}" -m "Release ${{ steps.version.outputs.tag }}"
+            git push origin "${{ steps.version.outputs.tag }}"
+          fi
+
       - name: Publish GitHub Release with APK
-        if: steps.build_meta.outputs.is_release == 'true'
+        if: steps.version.outputs.should_release == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.build_meta.outputs.tag }}
-          name: Noise Buds ${{ steps.build_meta.outputs.tag }}
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Noise Buds ${{ steps.version.outputs.tag }}
+          prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
           files: |
             dist/*.apk

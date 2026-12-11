@@ -33,9 +33,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.BluetoothSearching
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.BatteryChargingFull
-import androidx.compose.material.icons.rounded.BluetoothSearching
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Headphones
@@ -600,7 +600,7 @@ fun DeviceHubScreen(
             Spacer(modifier = Modifier.height(10.dp))
 
             DeviceActionCard(
-                icon = Icons.Rounded.BluetoothSearching,
+                icon = Icons.AutoMirrored.Rounded.BluetoothSearching,
                 title = "Find Device",
                 subtitle = "Run radar scan to re-discover earbuds",
                 onClick = onOpenDiscovery,
