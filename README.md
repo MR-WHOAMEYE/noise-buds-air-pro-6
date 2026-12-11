@@ -225,9 +225,9 @@ Run pure-JVM unit tests only (no Android SDK download required):
 
 ## CI/CD & Auto-Versioned GitHub Releases
 
-The workflow at `.github/workflows/android-ci-release.yml` automates testing, versioning, APK builds, and GitHub Releases:
+The workflow at `.github/workflows/android-ci-release.yml` automates versioning, APK builds, and GitHub Releases:
 
-- **Push to `main`**: Automatically inspects existing `vX.Y.Z` tags, increments the patch version (`v1.0.1`, `v1.0.2`, ...), computes `versionCode = major*10000 + minor*100 + patch`, runs unit tests, builds the APK, pushes the new tag, and publishes a GitHub Release with the APK and `checksums.txt`. Include `[skip release]` in a commit message to run CI without creating a release.
+- **Push to `main`**: Automatically inspects existing `vX.Y.Z` tags, increments the patch version (`v1.0.1`, `v1.0.2`, ...), computes `versionCode = major*10000 + minor*100 + patch`, builds the APK, pushes the new tag, and publishes a GitHub Release with the APK and `checksums.txt`. Include `[skip release]` in a commit message to run CI without creating a release.
 - **Push tag `v*`**: Builds and publishes a release for that exact tag (tags containing `-`, e.g., `v1.2.0-beta.1`, are marked as prereleases for the Nightly/Beta channel).
 - **Manual Trigger (`workflow_dispatch`)**: Allows specifying an explicit tag and prerelease toggle.
 
