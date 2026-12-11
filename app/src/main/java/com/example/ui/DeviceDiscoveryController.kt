@@ -139,11 +139,15 @@ class DeviceDiscoveryController(
     private val _connectError = MutableStateFlow<String?>(null)
     val connectError: StateFlow<String?> = _connectError.asStateFlow()
 
+    private val _isDiscoverySkipped = MutableStateFlow(false)
+    val isDiscoverySkipped: StateFlow<Boolean> = _isDiscoverySkipped.asStateFlow()
+
     /**
      * Called when the Discovery screen enters composition. Clears stale results and begins a live
      * discovery session if Bluetooth permissions and adapter are available.
      */
     fun enterDiscovery(hasBlePermissions: Boolean, isBluetoothEnabled: Boolean) {
+        _isDiscoverySkipped.value = false
         _selectedDiscoveryMac.value = null
         _connectError.value = null
         scanner.clearDiscoveredDevices()
@@ -259,6 +263,7 @@ class DeviceDiscoveryController(
             }
 
             runCatching { onRefreshWidgets() }
+            _isDiscoverySkipped.value = false
             _selectedDiscoveryMac.value = null
             onPersistedNavigate()
             return true
@@ -266,5 +271,25 @@ class DeviceDiscoveryController(
             _isConnecting.value = false
             connectMutex.unlock()
         }
+    }
+
+    /**
+     * Temporary debug-only bypass allowing emulator UI verification to enter the dashboard
+     * directly without fake MAC persistence, fake connection state, or fake battery data.
+     * Always rejected when [isDebugBuild] is false.
+     */
+    fun skipDiscoveryForTesting(
+        isDebugBuild: Boolean,
+        onNavigateToDashboard: () -> Unit
+    ): Boolean {
+        if (!isDebugBuild) {
+            return false
+        }
+        scanner.stopDiscoverySession()
+        _selectedDiscoveryMac.value = null
+        _connectError.value = null
+        _isDiscoverySkipped.value = true
+        onNavigateToDashboard()
+        return true
     }
 }

@@ -262,6 +262,7 @@ fun NoiseBudsApp(
                 DeviceDiscoveryScreen(
                     uiState = uiState,
                     permissionDeniedOnce = permissionDeniedOnce,
+                    isDebugBuild = BuildConfig.DEBUG,
                     onEnterDiscovery = { viewModel.enterDiscovery() },
                     onSyncDiscoveryConditions = { viewModel.syncDiscoveryConditions() },
                     onRescan = { viewModel.rescanDiscovery() },
@@ -277,6 +278,18 @@ fun NoiseBudsApp(
                                 launchSingleTop = true
                             }
                         }
+                    },
+                    onSkipFindDeviceForTesting = if (BuildConfig.DEBUG) {
+                        {
+                            viewModel.skipFindDeviceForTesting(isDebugBuild = BuildConfig.DEBUG) {
+                                navController.navigate(NoiseRoutes.HOME) {
+                                    popUpTo(navController.graph.id) { inclusive = true }
+                                    launchSingleTop = true
+                                }
+                            }
+                        }
+                    } else {
+                        null
                     }
                 )
             }
@@ -286,6 +299,8 @@ fun NoiseBudsApp(
                 DashboardScreen(
                     uiState = uiState,
                     contentPadding = innerPadding,
+                    onDashboardStarted = { viewModel.onDashboardEntered() },
+                    onDashboardStopped = { viewModel.onDashboardStopped() },
                     onScanNowClick = {
                         if (uiState.isScanning) {
                             viewModel.stopScan()

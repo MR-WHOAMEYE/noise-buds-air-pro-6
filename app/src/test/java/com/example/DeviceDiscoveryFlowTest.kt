@@ -9,10 +9,14 @@ import com.example.ble.PlatformScanHandle
 import com.example.ble.ScanCaller
 import com.example.data.BatteryRepository
 import com.example.data.PersistedBudsState
+import com.example.data.ReadingFreshness
 import com.example.data.TelemetryPreferencesStore
+import com.example.ui.DashboardTelemetryStatus
 import com.example.ui.DeviceDiscoveryController
 import com.example.ui.DiscoveryScannerGateway
 import com.example.ui.DiscoveryUiState
+import com.example.ui.NoiseBudsUiState
+import com.example.ui.NoiseBudsViewModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -521,5 +525,168 @@ class DeviceDiscoveryFlowTest {
         assertTrue(scanErr is DiscoveryUiState.ScanError)
         assertEquals("BLE scanner registration failed (code 2)", (scanErr as DiscoveryUiState.ScanError).message)
         assertFalse(scanErr.canSubmitConnect)
+    }
+
+    @Test
+    fun skipFindDevice_isDebugOnly_doesNotPersistFakeMacOrBatteryData_andBlocksReleaseBuilds() = runBlocking {
+        val store = FakeTelemetryStore(
+            initial = PersistedBudsState(
+                onboardingCompleted = false,
+                targetMacAddress = "",
+                deviceName = ""
+            )
+        )
+        val gateway = CoordinatorBackedDiscoveryGateway()
+        val repo = BatteryRepository(store)
+        val controller = DeviceDiscoveryController(gateway, repo)
+        controller.enterDiscovery(hasBlePermissions = true, isBluetoothEnabled = true)
+        assertEquals(1, gateway.activeScans.get())
+
+        // 1. Release / non-debug build MUST reject skipDiscoveryForTesting
+        var releaseNavigated = false
+        val releaseSkipped = controller.skipDiscoveryForTesting(isDebugBuild = false) {
+            releaseNavigated = true
+        }
+        assertFalse(releaseSkipped)
+        assertFalse(releaseNavigated)
+        assertFalse(controller.isDiscoverySkipped.value)
+        assertEquals(1, gateway.activeScans.get())
+
+        // 2. Debug build allows skip, stops discovery scan, navigates to Dashboard WITHOUT fake state
+        var debugNavigated = false
+        val debugSkipped = controller.skipDiscoveryForTesting(isDebugBuild = true) {
+            debugNavigated = true
+        }
+        assertTrue(debugSkipped)
+        assertTrue(debugNavigated)
+        assertTrue(controller.isDiscoverySkipped.value)
+        assertEquals(0, gateway.activeScans.get())
+        assertFalse(store.committed.get())
+
+        val persisted = repo.getCurrentState()
+        assertFalse(persisted.onboardingCompleted)
+        assertFalse(persisted.hasConfiguredDevice)
+        assertEquals("", persisted.targetMacAddress)
+        assertEquals("", persisted.deviceName)
+        assertNull(persisted.leftPercent)
+        assertNull(persisted.rightPercent)
+        assertNull(persisted.casePercent)
+        assertEquals(NoiseBleDecoder.ChargingState.UNKNOWN, persisted.leftChargingState)
+        assertEquals(NoiseBleDecoder.ChargingState.UNKNOWN, persisted.rightChargingState)
+        assertEquals(NoiseBleDecoder.ChargingState.UNKNOWN, persisted.caseChargingState)
+
+        val skippedUi = NoiseBudsUiState(
+            persisted = persisted,
+            isDiscoverySkipped = controller.isDiscoverySkipped.value,
+            hasBlePermissions = true,
+            isBluetoothEnabled = true,
+            nowMillis = 1_700_000_000_000L
+        )
+        assertFalse(skippedUi.hasConfiguredDevice)
+        assertEquals(ReadingFreshness.UNAVAILABLE, skippedUi.overallFreshness)
+        assertEquals(DashboardTelemetryStatus.UNAVAILABLE, skippedUi.dashboardStatus)
+
+        // Skipping must NEVER trigger automatic Dashboard telemetry initialization as if paired
+        assertFalse(
+            NoiseBudsViewModel.shouldInitializeDashboardTelemetry(
+                isDiscoverySkipped = true,
+                persisted = persisted,
+                hasBlePermissions = true,
+                isBluetoothEnabled = true
+            )
+        )
+    }
+
+    @Test
+    fun dashboardTelemetryInitializationAndStatusTransitions_workAfterRealOnboarding() = runBlocking {
+        val store = FakeTelemetryStore(
+            initial = PersistedBudsState(
+                onboardingCompleted = false,
+                targetMacAddress = "",
+                deviceName = ""
+            )
+        )
+        val gateway = CoordinatorBackedDiscoveryGateway()
+        val repo = BatteryRepository(store)
+        val controller = DeviceDiscoveryController(gateway, repo)
+
+        controller.enterDiscovery(hasBlePermissions = true, isBluetoothEnabled = true)
+        val realMac = "14:A3:2F:91:08:BC"
+        gateway.emitDevice(sampleDevice(name = "Noise Air Buds Pro 6", mac = realMac))
+        assertTrue(controller.selectDevice(realMac))
+        assertTrue(controller.connectSelectedDevice { })
+
+        val onboarded = repo.getCurrentState()
+        assertTrue(onboarded.hasConfiguredDevice)
+        assertTrue(
+            NoiseBudsViewModel.shouldInitializeDashboardTelemetry(
+                isDiscoverySkipped = controller.isDiscoverySkipped.value,
+                persisted = onboarded,
+                hasBlePermissions = true,
+                isBluetoothEnabled = true
+            )
+        )
+        // Missing permissions or disabled Bluetooth prevents scan initialization cleanly
+        assertFalse(
+            NoiseBudsViewModel.shouldInitializeDashboardTelemetry(
+                isDiscoverySkipped = false,
+                persisted = onboarded,
+                hasBlePermissions = false,
+                isBluetoothEnabled = true
+            )
+        )
+        assertFalse(
+            NoiseBudsViewModel.shouldInitializeDashboardTelemetry(
+                isDiscoverySkipped = false,
+                persisted = onboarded,
+                hasBlePermissions = true,
+                isBluetoothEnabled = false
+            )
+        )
+
+        val t0 = 1_700_000_000_000L
+        // 1. Waiting / scanning state before first packet arrives
+        val searchingUi = NoiseBudsUiState(
+            persisted = onboarded,
+            scanState = BleScanState.Scanning(remainingSeconds = 15, mode = BleScanMode.TELEMETRY),
+            hasBlePermissions = true,
+            isBluetoothEnabled = true,
+            nowMillis = t0
+        )
+        assertEquals(DashboardTelemetryStatus.SEARCHING, searchingUi.dashboardStatus)
+        assertEquals(ReadingFreshness.UNAVAILABLE, searchingUi.overallFreshness)
+
+        // 2. Real 0x4351 packet arrives -> LIVE
+        val packet = NoiseBleDecoder.decodeServiceData(
+            NoiseBleDecoder.hexStringToByteArray(NoiseBleDecoderTest.CAPTURED_CHARGING_SERVICE_HEX)
+        )!!
+        assertTrue(repo.saveDecodedPacket(packet, realMac, "Noise Air Buds Pro 6", -55, t0))
+        val livePersisted = repo.getCurrentState()
+        val liveUi = NoiseBudsUiState(
+            persisted = livePersisted,
+            scanState = BleScanState.Completed(true, "Fresh telemetry received", t0),
+            hasBlePermissions = true,
+            isBluetoothEnabled = true,
+            nowMillis = t0 + 1_000L
+        )
+        assertEquals(DashboardTelemetryStatus.LIVE, liveUi.dashboardStatus)
+        assertEquals(ReadingFreshness.LIVE, liveUi.overallFreshness)
+
+        // 3. After 3-minute window expires -> STALE (never LIVE)
+        val staleUi = liveUi.copy(nowMillis = t0 + BatteryRepository.FRESHNESS_WINDOW_MS + 1_000L)
+        assertEquals(DashboardTelemetryStatus.STALE, staleUi.dashboardStatus)
+        assertEquals(ReadingFreshness.STALE, staleUi.overallFreshness)
+
+        // 4. Cleared cache when idle -> UNAVAILABLE
+        repo.clearCachedTelemetry()
+        val unavailableUi = NoiseBudsUiState(
+            persisted = repo.getCurrentState(),
+            scanState = BleScanState.Idle,
+            hasBlePermissions = true,
+            isBluetoothEnabled = true,
+            nowMillis = t0 + 5_000L
+        )
+        assertEquals(DashboardTelemetryStatus.UNAVAILABLE, unavailableUi.dashboardStatus)
+        assertEquals(ReadingFreshness.UNAVAILABLE, unavailableUi.overallFreshness)
     }
 }

@@ -10,13 +10,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -84,7 +89,12 @@ fun SettingsScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(NoiseColors.Surface)
-            .padding(contentPadding),
+            .padding(contentPadding)
+            .windowInsetsPadding(
+                WindowInsets.safeDrawing.only(
+                    WindowInsetsSides.Top + WindowInsetsSides.Horizontal
+                )
+            ),
         contentAlignment = Alignment.TopCenter
     ) {
         Column(
@@ -113,12 +123,15 @@ fun SettingsScreen(
                 SettingsDivider()
                 SettingsClickableRow(
                     title = stringResource(R.string.settings_device_address),
-                    subtitle = if (persisted.hasMacMismatch) {
-                        "Configured: ${persisted.targetMacAddress} · Detected: ${persisted.detectedMacAddress}"
-                    } else {
-                        persisted.targetMacAddress
+                    subtitle = when {
+                        persisted.hasMacMismatch ->
+                            "Configured: ${persisted.targetMacAddress.ifBlank { "None" }} · Detected: ${persisted.detectedMacAddress}"
+                        persisted.targetMacAddress.isNotBlank() ->
+                            persisted.targetMacAddress
+                        else ->
+                            "Not configured (tap to enter MAC)"
                     },
-                    isMonoSubtitle = true,
+                    isMonoSubtitle = persisted.targetMacAddress.isNotBlank(),
                     onClick = { showMacDialog = true },
                     testTag = "settings_edit_mac_row"
                 )

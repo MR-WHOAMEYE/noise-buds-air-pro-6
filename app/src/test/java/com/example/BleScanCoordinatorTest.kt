@@ -169,4 +169,51 @@ class BleScanCoordinatorTest {
         delay(10L)
         assertFalse(coordinator.stopActiveSession("Nothing active"))
     }
+
+    @Test
+    fun dashboardTelemetry_replacesDiscoveryAndCoalescesDuplicateTelemetryStarts() = runBlocking {
+        val coordinator = BleScanCoordinator()
+        var discoveryStops = 0
+        var telemetryStarts = 0
+        var telemetryStops = 0
+
+        val discovery = coordinator.beginSession(
+            caller = ScanCaller.DISCOVERY,
+            mode = BleScanMode.DISCOVERY,
+            replaceExisting = true
+        ) {
+            PlatformScanHandle { discoveryStops++ }
+        } as BleScanCoordinator.BeginResult.Started
+
+        // Transitioning to Dashboard with coalesceIfActiveMode = TELEMETRY MUST replace DISCOVERY
+        val telemetry1 = coordinator.beginSession(
+            caller = ScanCaller.DASHBOARD,
+            mode = BleScanMode.TELEMETRY,
+            replaceExisting = true,
+            coalesceIfActiveMode = BleScanMode.TELEMETRY
+        ) {
+            telemetryStarts++
+            PlatformScanHandle { telemetryStops++ }
+        } as BleScanCoordinator.BeginResult.Started
+
+        assertEquals(1, discoveryStops)
+        assertFalse(coordinator.isSessionActive(discovery.sessionId))
+        assertTrue(coordinator.isSessionActive(telemetry1.sessionId))
+        assertEquals(1, telemetryStarts)
+
+        // Repeated ON_START / LaunchedEffect entry on Dashboard MUST coalesce without restarting
+        val telemetry2 = coordinator.beginSession(
+            caller = ScanCaller.DASHBOARD,
+            mode = BleScanMode.TELEMETRY,
+            replaceExisting = true,
+            coalesceIfActiveMode = BleScanMode.TELEMETRY
+        ) {
+            telemetryStarts++
+            PlatformScanHandle { telemetryStops++ }
+        }
+        assertTrue(telemetry2 is BleScanCoordinator.BeginResult.CoalescedWithActive)
+        assertEquals(1, telemetryStarts)
+        assertEquals(0, telemetryStops)
+        assertTrue(coordinator.isSessionActive(telemetry1.sessionId))
+    }
 }

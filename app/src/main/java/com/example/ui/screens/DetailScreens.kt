@@ -1,6 +1,9 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -11,6 +14,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,9 +22,11 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -28,7 +34,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -49,11 +54,14 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -62,10 +70,15 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
@@ -88,7 +101,7 @@ import java.util.Locale
 /**
  * SCREEN 06 — EARBUD DETAILS
  * Large isolated three-quarter earbud render on pure-black OLED stage with scroll parallax,
- * Left/Right switcher, charging-state icon, progress bar, and last-seen metadata.
+ * horizontal swipe Left/Right navigation, charging-state icon, progress bar, and last-seen metadata.
  */
 @Composable
 fun EarbudDetailScreen(
@@ -98,26 +111,58 @@ fun EarbudDetailScreen(
 ) {
     val scrollState = rememberScrollState()
     val view = LocalView.current
-    var isLeft by rememberSaveable(initialSide) { mutableStateOf(initialSide.equals("left", ignoreCase = true)) }
+    val density = LocalDensity.current
 
-    val persisted = uiState.persisted
-    val percentage = if (isLeft) persisted.leftPercent else persisted.rightPercent
-    val chargingState = if (isLeft) persisted.leftChargingState else persisted.rightChargingState
-    val updatedAt = if (isLeft) persisted.leftUpdatedAt else persisted.rightUpdatedAt
-    val freshness = if (isLeft) uiState.leftFreshness else uiState.rightFreshness
-
-    val channelTagHex = when {
-        isLeft && !persisted.swapLeftRight -> "0x11"
-        !isLeft && !persisted.swapLeftRight -> "0x12 / 0x13"
-        isLeft && persisted.swapLeftRight -> "0x12 / 0x13 (Swapped)"
-        else -> "0x11 (Swapped)"
+    var selectedSide by rememberSaveable(initialSide) {
+        mutableStateOf(EarbudSide.fromRouteArg(initialSide))
     }
+    val currentSide by rememberUpdatedState(selectedSide)
+
+    val swipeThresholdPx = with(density) { EarbudSwipeDetector.MIN_SWIPE_DISTANCE_DP.dp.toPx() }
+    val swipeTracker = remember(swipeThresholdPx) { EarbudSwipeSessionTracker(swipeThresholdPx) }
+
+    val switchToLeftLabel = stringResource(R.string.detail_switch_to_left_cd)
+    val switchToRightLabel = stringResource(R.string.detail_switch_to_right_cd)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(NoiseColors.Surface)
-            .windowInsetsPadding(WindowInsets.safeDrawing),
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .pointerInput(swipeTracker) {
+                detectHorizontalDragGestures(
+                    onDragStart = { swipeTracker.onGestureStart() },
+                    onDragEnd = { swipeTracker.onGestureEnd() },
+                    onDragCancel = { swipeTracker.onGestureCancel() },
+                    onHorizontalDrag = { change, dragAmount ->
+                        val dragY = change.positionChange().y
+                        val nextSide = swipeTracker.onHorizontalDrag(
+                            currentSide = currentSide,
+                            dragAmountX = dragAmount,
+                            dragAmountY = dragY
+                        )
+                        change.consume()
+                        if (nextSide != null && nextSide != currentSide) {
+                            NoiseHaptics.tap(view)
+                            selectedSide = nextSide
+                        }
+                    }
+                )
+            }
+            .semantics {
+                val actionLabel = if (selectedSide == EarbudSide.LEFT) {
+                    switchToRightLabel
+                } else {
+                    switchToLeftLabel
+                }
+                customActions = listOf(
+                    CustomAccessibilityAction(actionLabel) {
+                        selectedSide = selectedSide.opposite()
+                        true
+                    }
+                )
+            }
+            .testTag("earbud_detail_root"),
         contentAlignment = Alignment.TopCenter
     ) {
         Column(
@@ -127,10 +172,10 @@ fun EarbudDetailScreen(
                 .verticalScroll(scrollState)
                 .padding(horizontal = 20.dp, vertical = 12.dp)
         ) {
-            // Top bar + side switcher
+            // Minimal top navigation bar: Back button on the left only
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.Start,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
@@ -148,171 +193,158 @@ fun EarbudDetailScreen(
                         tint = MaterialTheme.colorScheme.onSurface
                     )
                 }
-
-                // Segmented Left / Right switcher pill
-                Row(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(NoiseColors.SurfaceContainer)
-                        .border(1.dp, NoiseColors.Outline, CircleShape)
-                        .padding(3.dp)
-                ) {
-                    SideToggleChip(
-                        label = "LEFT",
-                        selected = isLeft,
-                        onClick = {
-                            if (!isLeft) {
-                                NoiseHaptics.tap(view)
-                                isLeft = true
-                            }
-                        },
-                        testTag = "earbud_switch_left"
-                    )
-                    SideToggleChip(
-                        label = "RIGHT",
-                        selected = !isLeft,
-                        onClick = {
-                            if (isLeft) {
-                                NoiseHaptics.tap(view)
-                                isLeft = false
-                            }
-                        },
-                        testTag = "earbud_switch_right"
-                    )
-                }
-
-                Spacer(modifier = Modifier.size(48.dp))
             }
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Animated isolated earbud render with scroll-driven graphicsLayer 3D parallax
+            // Synchronized horizontal slide transition for earbud visual and side-specific battery data
             AnimatedContent(
-                targetState = isLeft,
+                targetState = selectedSide,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clipToBounds(),
                 transitionSpec = {
-                    val direction = if (targetState) -1 else 1
-                    (slideInHorizontally { it / 4 * direction } + fadeIn()) togetherWith
-                        (slideOutHorizontally { -it / 4 * direction } + fadeOut())
+                    val direction = if (targetState == EarbudSide.RIGHT) 1 else -1
+                    (slideInHorizontally(
+                        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing)
+                    ) { fullWidth -> fullWidth * direction } + fadeIn(
+                        animationSpec = tween(durationMillis = 220)
+                    )) togetherWith (slideOutHorizontally(
+                        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
+                    ) { fullWidth -> -fullWidth * direction } + fadeOut(
+                        animationSpec = tween(durationMillis = 180)
+                    )) using SizeTransform(clip = false)
                 },
-                label = "earbud_render_transition"
-            ) { showingLeft ->
-                ParallaxHardwareRender(
-                    drawableRes = if (showingLeft) R.drawable.img_earbud_left else R.drawable.img_earbud_right,
-                    contentDescription = if (showingLeft) "Left Noise Air Buds Pro 6 earbud" else "Right Noise Air Buds Pro 6 earbud",
-                    scrollOffsetPx = { scrollState.value.toFloat() },
-                    imageHeight = 260.dp,
-                    parallaxFactor = 0.38f,
-                    maxTiltDegrees = 16f,
-                    showStudioSpotlight = true
-                )
-            }
+                label = "earbud_swipe_transition"
+            ) { showingSide ->
+                val isLeft = showingSide == EarbudSide.LEFT
+                val display = resolveEarbudTelemetry(showingSide, uiState)
 
-            Spacer(modifier = Modifier.height(20.dp))
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    ParallaxHardwareRender(
+                        drawableRes = if (isLeft) R.drawable.img_earbud_left else R.drawable.img_earbud_right,
+                        contentDescription = if (isLeft) {
+                            "Left Noise Air Buds Pro 6 earbud"
+                        } else {
+                            "Right Noise Air Buds Pro 6 earbud"
+                        },
+                        scrollOffsetPx = { scrollState.value.toFloat() },
+                        imageHeight = 260.dp,
+                        parallaxFactor = 0.38f,
+                        maxTiltDegrees = 16f,
+                        showStudioSpotlight = true
+                    )
 
-            Text(
-                text = if (isLeft) {
-                    stringResource(R.string.detail_left_earbud)
-                } else {
-                    stringResource(R.string.detail_right_earbud)
-                },
-                style = MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.onSurface
-            )
+                    Spacer(modifier = Modifier.height(20.dp))
 
-            Spacer(modifier = Modifier.height(14.dp))
-
-            // Primary telemetry readout card
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-            ) {
-                Column(modifier = Modifier.padding(18.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = percentage?.let { "$it%" } ?: "--",
-                            style = MaterialTheme.typography.displayLarge.copy(fontSize = 48.sp, lineHeight = 52.sp),
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        MonochromeBatteryIcon(
-                            percentage = percentage,
-                            chargingState = chargingState
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (chargingState == NoiseBleDecoder.ChargingState.CHARGING) {
-                            Icon(
-                                imageVector = Icons.Rounded.Bolt,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                        }
-                        Text(
-                            text = formatComponentStatusLabel(
-                                percentage = percentage,
-                                chargingState = chargingState,
-                                freshness = freshness,
-                                chargingText = stringResource(R.string.charge_state_charging),
-                                notChargingText = stringResource(R.string.charge_state_not_charging),
-                                chargingUnknownText = stringResource(R.string.charge_state_charging_unknown),
-                                unavailableText = stringResource(R.string.charge_state_unknown)
-                            ),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        text = if (isLeft) {
+                            stringResource(R.string.detail_left_earbud)
+                        } else {
+                            stringResource(R.string.detail_right_earbud)
+                        },
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.testTag("earbud_detail_title")
+                    )
 
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    MonochromeBatteryProgressBar(percentage = percentage, height = 8.dp)
+                    // Primary telemetry readout card
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    ) {
+                        Column(modifier = Modifier.padding(18.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = display.percentage?.let { "$it%" } ?: "--",
+                                    style = MaterialTheme.typography.displayLarge.copy(fontSize = 48.sp, lineHeight = 52.sp),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.testTag("earbud_detail_percentage")
+                                )
+                                MonochromeBatteryIcon(
+                                    percentage = display.percentage,
+                                    chargingState = display.chargingState
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (display.chargingState == NoiseBleDecoder.ChargingState.CHARGING) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Bolt,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                }
+                                Text(
+                                    text = formatComponentStatusLabel(
+                                        percentage = display.percentage,
+                                        chargingState = display.chargingState,
+                                        freshness = display.freshness,
+                                        chargingText = stringResource(R.string.charge_state_charging),
+                                        notChargingText = stringResource(R.string.charge_state_not_charging),
+                                        chargingUnknownText = stringResource(R.string.charge_state_charging_unknown),
+                                        unavailableText = stringResource(R.string.charge_state_unknown)
+                                    ),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(14.dp))
+
+                            MonochromeBatteryProgressBar(percentage = display.percentage, height = 8.dp)
+
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            Text(
+                                text = formatFreshnessTimestamp(display.updatedAtMillis, uiState.nowMillis, display.freshness),
+                                style = MonoSmallStyle,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    Text(
-                        text = formatFreshnessTimestamp(updatedAt, uiState.nowMillis, freshness),
-                        style = MonoSmallStyle,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            // Telemetry specifications panel
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    TelemetryMetaRow(label = "TLV Channel", value = channelTagHex)
-                    HorizontalDivider(
-                        modifier = Modifier.padding(vertical = 10.dp),
-                        color = NoiseColors.OutlineVariant
-                    )
-                    TelemetryMetaRow(
-                        label = "Device Address",
-                        value = persisted.detectedMacAddress.ifBlank { persisted.targetMacAddress }
-                    )
-                    HorizontalDivider(
-                        modifier = Modifier.padding(vertical = 10.dp),
-                        color = NoiseColors.OutlineVariant
-                    )
-                    TelemetryMetaRow(
-                        label = "Last Signal (RSSI)",
-                        value = persisted.lastRssi?.let { "$it dBm" } ?: "--"
-                    )
+                    // Telemetry specifications panel
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            TelemetryMetaRow(label = "TLV Channel", value = display.tlvChannelLabel)
+                            HorizontalDivider(
+                                modifier = Modifier.padding(vertical = 10.dp),
+                                color = NoiseColors.OutlineVariant
+                            )
+                            TelemetryMetaRow(
+                                label = "Device Address",
+                                value = display.deviceAddressLabel
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.padding(vertical = 10.dp),
+                                color = NoiseColors.OutlineVariant
+                            )
+                            TelemetryMetaRow(
+                                label = "Last Signal (RSSI)",
+                                value = display.rssiLabel
+                            )
+                        }
+                    }
                 }
             }
 
@@ -540,7 +572,12 @@ fun DeviceHubScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(NoiseColors.Surface)
-            .padding(contentPadding),
+            .padding(contentPadding)
+            .windowInsetsPadding(
+                WindowInsets.safeDrawing.only(
+                    WindowInsetsSides.Top + WindowInsetsSides.Horizontal
+                )
+            ),
         contentAlignment = Alignment.TopCenter
     ) {
         Column(
@@ -556,8 +593,12 @@ fun DeviceHubScreen(
                 color = MaterialTheme.colorScheme.onSurface
             )
             Spacer(modifier = Modifier.height(4.dp))
+            val deviceIdentityLine = listOf(
+                persisted.deviceName.takeIf { it.isNotBlank() },
+                persisted.targetMacAddress.takeIf { it.isNotBlank() }
+            ).joinToString(" · ").ifBlank { stringResource(R.string.dashboard_no_device_selected) }
             Text(
-                text = "${persisted.deviceName} · ${persisted.targetMacAddress}",
+                text = deviceIdentityLine,
                 style = MonoSmallStyle,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -659,30 +700,6 @@ fun DeviceHubScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
         }
-    }
-}
-
-@Composable
-private fun SideToggleChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    testTag: String
-) {
-    Box(
-        modifier = Modifier
-            .clip(CircleShape)
-            .background(if (selected) MaterialTheme.colorScheme.primary else Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-            .testTag(testTag),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-            color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
-        )
     }
 }
 

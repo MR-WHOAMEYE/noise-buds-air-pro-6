@@ -149,6 +149,9 @@ data class PersistedBudsState(
     val hasLiveReadingInSession: Boolean
         get() = liveSessionSyncedAt > 0L
 
+    val hasConfiguredDevice: Boolean
+        get() = onboardingCompleted && NoiseBleDecoder.isValidMacAddress(targetMacAddress)
+
     val hasMacMismatch: Boolean
         get() = detectedMacAddress.isNotBlank() &&
             NoiseBleDecoder.isValidMacAddress(detectedMacAddress) &&
@@ -304,6 +307,20 @@ private class DataStoreTelemetryStore(
         val rightPct = prefs[Keys.RIGHT_PERCENT]
         val casePct = prefs[Keys.CASE_PERCENT]
 
+        val onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false
+        val storedTargetMac = prefs[Keys.TARGET_MAC]?.trim()?.uppercase().orEmpty()
+        val storedDeviceName = prefs[Keys.DEVICE_NAME]?.trim().orEmpty()
+        val resolvedTargetMac = when {
+            storedTargetMac.isNotBlank() -> storedTargetMac
+            onboardingCompleted -> NoiseBleDecoder.DEFAULT_MAC_ADDRESS
+            else -> ""
+        }
+        val resolvedDeviceName = when {
+            storedDeviceName.isNotBlank() -> storedDeviceName
+            onboardingCompleted || storedTargetMac.isNotBlank() -> NoiseBleDecoder.DEFAULT_DEVICE_NAME
+            else -> ""
+        }
+
         return PersistedBudsState(
             rawLeftPercent = leftPct,
             rawLeftChargingState = parseChargingState(
@@ -331,7 +348,7 @@ private class DataStoreTelemetryStore(
             ),
             caseUpdatedAt = prefs[Keys.CASE_UPDATED_AT] ?: 0L,
             lastSyncedAt = prefs[Keys.LAST_SYNCED_AT] ?: 0L,
-            deviceName = prefs[Keys.DEVICE_NAME] ?: NoiseBleDecoder.DEFAULT_DEVICE_NAME,
+            deviceName = resolvedDeviceName,
             detectedMacAddress = prefs[Keys.DETECTED_MAC] ?: "",
             identityMatchType = prefs[Keys.IDENTITY_MATCH_TYPE] ?: "",
             lastRssi = prefs[Keys.LAST_RSSI],
@@ -341,8 +358,8 @@ private class DataStoreTelemetryStore(
             lastRefreshStatus = refreshStatus,
             lastRefreshMessage = prefs[Keys.LAST_REFRESH_MESSAGE] ?: "",
             lastRefreshAt = prefs[Keys.LAST_REFRESH_AT] ?: 0L,
-            onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
-            targetMacAddress = prefs[Keys.TARGET_MAC] ?: NoiseBleDecoder.DEFAULT_MAC_ADDRESS,
+            onboardingCompleted = onboardingCompleted,
+            targetMacAddress = resolvedTargetMac,
             swapLeftRight = prefs[Keys.SWAP_LEFT_RIGHT] ?: false,
             backgroundMonitoringEnabled = prefs[Keys.BACKGROUND_MONITORING] ?: false,
             autoScanEnabled = prefs[Keys.AUTO_SCAN] ?: true,
@@ -651,7 +668,9 @@ class BatteryRepository internal constructor(
                 store.update { current ->
                     val matchesDetected = current.detectedMacAddress.equals(normalized, ignoreCase = true)
                     val changed = !current.targetMacAddress.equals(normalized, ignoreCase = true)
-                    val resolvedName = deviceName?.trim()?.takeIf { it.isNotBlank() } ?: current.deviceName
+                    val resolvedName = deviceName?.trim()?.takeIf { it.isNotBlank() }
+                        ?: current.deviceName.takeIf { it.isNotBlank() }
+                        ?: NoiseBleDecoder.DEFAULT_DEVICE_NAME
                     if (changed && !matchesDetected) {
                         clearedOldData = true
                         current.copy(

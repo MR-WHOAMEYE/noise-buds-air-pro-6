@@ -521,13 +521,15 @@ fun BluetoothPermissionsScreen(
 fun DeviceDiscoveryScreen(
     uiState: NoiseBudsUiState,
     permissionDeniedOnce: Boolean,
+    isDebugBuild: Boolean = false,
     onEnterDiscovery: () -> Unit,
     onSyncDiscoveryConditions: () -> Unit,
     onRescan: () -> Unit,
     onExitDiscovery: () -> Unit,
     onSelectDevice: (String) -> Boolean,
     onRequestPermissions: () -> Unit,
-    onConnectSelectedDevice: () -> Unit
+    onConnectSelectedDevice: () -> Unit,
+    onSkipFindDeviceForTesting: (() -> Unit)? = null
 ) {
     val scrollState = rememberScrollState()
     val context = LocalContext.current
@@ -750,11 +752,29 @@ fun DeviceDiscoveryScreen(
                 }
 
                 is DiscoveryUiState.Searching -> {
-                    DiscoverySearchingCard(
-                        title = stringResource(R.string.discovery_status_searching),
-                        subtitle = stringResource(R.string.discovery_searching_hint),
-                        isScanning = discoveryState.isScanning
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
+                            .testTag("discovery_searching_status"),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (discoveryState.isScanning) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 1.8.dp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                        }
+                        Text(
+                            text = discoveryState.statusMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
 
                 is DiscoveryUiState.DevicesFound -> {
@@ -858,51 +878,27 @@ fun DeviceDiscoveryScreen(
                     }
                 )
             }
-        }
-    }
-}
 
-@Composable
-private fun DiscoverySearchingCard(
-    title: String,
-    subtitle: String,
-    isScanning: Boolean
-) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("discovery_searching_card"),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 20.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            if (isScanning) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(22.dp),
-                    strokeWidth = 2.dp,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Spacer(modifier = Modifier.height(12.dp))
+            if (isDebugBuild && onSkipFindDeviceForTesting != null) {
+                Spacer(modifier = Modifier.height(4.dp))
+                TextButton(
+                    onClick = {
+                        NoiseHaptics.tap(view)
+                        onSkipFindDeviceForTesting()
+                    },
+                    enabled = !isConnecting,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("skip_find_device_button")
+                ) {
+                    Text(
+                        text = stringResource(R.string.discovery_skip_debug),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
+                    )
+                }
             }
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                textAlign = TextAlign.Center
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center
-            )
         }
     }
 }

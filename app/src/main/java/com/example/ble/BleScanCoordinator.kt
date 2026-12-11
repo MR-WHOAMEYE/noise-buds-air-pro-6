@@ -75,18 +75,25 @@ class BleScanCoordinator {
      *
      * @param replaceExisting When false (used by background service / auto-scan receiver), coalesces
      * with an active scan instead of disrupting it. When true (used by explicit Dashboard, Widget,
-     * Discovery, or Inspector requests), cleanly stops and cleans up any active scan first.
+     * Discovery, or Inspector requests), cleanly stops and cleans up any active scan first unless
+     * [coalesceIfActiveMode] matches the currently active scan mode.
+     * @param coalesceIfActiveMode Optional mode guard: when set and the active session is already in
+     * this mode, returns [BeginResult.CoalescedWithActive] instead of restarting the scan, while
+     * still replacing sessions in any other mode (e.g., TELEMETRY replacing DISCOVERY).
      */
     suspend fun beginSession(
         caller: ScanCaller,
         mode: BleScanMode,
         replaceExisting: Boolean,
+        coalesceIfActiveMode: BleScanMode? = null,
         startPlatformScan: (sessionId: Long) -> PlatformScanHandle
     ): BeginResult = withContext(NonCancellable) {
         stateMutex.withLock {
             val current = activeSession
             if (current != null) {
-                if (!replaceExisting) {
+                val shouldCoalesce = !replaceExisting ||
+                    (coalesceIfActiveMode != null && current.mode == coalesceIfActiveMode)
+                if (shouldCoalesce) {
                     return@withLock BeginResult.CoalescedWithActive(
                         activeSessionId = current.sessionId,
                         activeCaller = current.caller,

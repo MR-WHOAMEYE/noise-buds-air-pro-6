@@ -36,6 +36,7 @@
     <string name="discovery_cta">CONNECT DEVICE</string>
     <string name="discovery_cta_saving">SAVING DEVICE…</string>
     <string name="discovery_rescan">RESCAN</string>
+    <string name="discovery_skip_debug">Skip Find Device</string>
 
     <!-- Main Dashboard -->
     <string name="status_connected">Connected</string>
@@ -61,6 +62,7 @@
     <string name="action_scan_now">SCAN NOW</string>
     <string name="action_scanning">SCANNING…</string>
     <string name="last_sync_never">Unavailable</string>
+    <string name="dashboard_no_device_selected">No device selected</string>
 
     <!-- Bottom Navigation -->
     <string name="nav_home">HOME</string>
@@ -76,6 +78,8 @@
     <string name="detail_battery_history">BATTERY HISTORY</string>
     <string name="detail_history_empty">Open the case lid and scan to build a local battery history curve.</string>
     <string name="detail_back_cd">Navigate back</string>
+    <string name="detail_switch_to_left_cd">Switch to Left Earbud</string>
+    <string name="detail_switch_to_right_cd">Switch to Right Earbud</string>
 
     <!-- Raw BLE Inspector -->
     <string name="inspector_title">BLE Inspector</string>

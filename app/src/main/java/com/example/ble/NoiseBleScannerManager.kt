@@ -146,6 +146,24 @@ class NoiseBleScannerManager private constructor(context: Context) : DiscoverySc
     }
 
     /**
+     * Ensures passive telemetry monitoring (Service UUID 0x4351) is active when entering Dashboard
+     * after onboarding or foreground resume. Replaces any winding-down DISCOVERY session while
+     * safely coalescing if a TELEMETRY session is already running.
+     */
+    fun ensureTelemetryMonitoring(
+        durationSeconds: Int? = null,
+        caller: ScanCaller = ScanCaller.DASHBOARD
+    ) {
+        startScanBurst(
+            durationSeconds = durationSeconds,
+            discoveryMode = false,
+            caller = caller,
+            replaceExisting = true,
+            coalesceIfActiveMode = BleScanMode.TELEMETRY
+        )
+    }
+
+    /**
      * Starts a serialized passive BLE scan burst. Automatically stops after [durationSeconds]
      * and cleans up its session-scoped callback on timeout, failure, or cancellation.
      */
@@ -154,7 +172,8 @@ class NoiseBleScannerManager private constructor(context: Context) : DiscoverySc
         durationSeconds: Int? = null,
         discoveryMode: Boolean = false,
         caller: ScanCaller = if (discoveryMode) ScanCaller.DISCOVERY else ScanCaller.DASHBOARD,
-        replaceExisting: Boolean = true
+        replaceExisting: Boolean = true,
+        coalesceIfActiveMode: BleScanMode? = null
     ) {
         val mode = if (discoveryMode) BleScanMode.DISCOVERY else BleScanMode.TELEMETRY
 
@@ -214,7 +233,8 @@ class NoiseBleScannerManager private constructor(context: Context) : DiscoverySc
             val beginResult = coordinator.beginSession(
                 caller = caller,
                 mode = mode,
-                replaceExisting = replaceExisting
+                replaceExisting = replaceExisting,
+                coalesceIfActiveMode = coalesceIfActiveMode
             ) { sessionId ->
                 startedSessionId = sessionId
                 freshPacketReceivedInBurst.set(false)

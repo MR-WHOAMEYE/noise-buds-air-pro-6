@@ -64,9 +64,12 @@ class BluetoothConnectionReceiver : BroadcastReceiver() {
                         ""
                     }
 
-                    val isTargetDevice = targetMac.isBlank() ||
+                    val isTargetDevice = if (targetMac.isNotBlank()) {
                         connectedMac.equals(targetMac, ignoreCase = true) ||
-                        deviceName.contains("Noise", ignoreCase = true)
+                            deviceName.contains("Noise", ignoreCase = true)
+                    } else {
+                        prefs.onboardingCompleted && deviceName.contains("Noise", ignoreCase = true)
+                    }
 
                     if (!isTargetDevice) return@launch
                 }

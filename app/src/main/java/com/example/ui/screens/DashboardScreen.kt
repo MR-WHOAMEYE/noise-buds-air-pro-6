@@ -14,13 +14,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -32,6 +37,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,10 +49,14 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.ble.BleScanState
 import com.example.data.ReadingFreshness
 import com.example.data.RefreshOutcomeStatus
+import com.example.ui.DashboardTelemetryStatus
 import com.example.ui.NoiseBudsUiState
 import com.example.ui.components.MonochromeBatteryCard
 import com.example.ui.components.NoiseHaptics
@@ -67,6 +78,8 @@ import com.example.ui.theme.NoiseColors
 fun DashboardScreen(
     uiState: NoiseBudsUiState,
     contentPadding: PaddingValues,
+    onDashboardStarted: () -> Unit = {},
+    onDashboardStopped: () -> Unit = {},
     onScanNowClick: () -> Unit,
     onRequestPermissionsClick: () -> Unit,
     onOpenLeftBudDetail: () -> Unit,
@@ -76,22 +89,60 @@ fun DashboardScreen(
     val scrollState = rememberScrollState()
     val context = LocalContext.current
     val view = LocalView.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val persisted = uiState.persisted
 
-    val statusLabel = when {
-        !uiState.hasBlePermissions -> stringResource(R.string.status_permission_needed)
-        !uiState.isBluetoothEnabled -> stringResource(R.string.status_bluetooth_off)
-        uiState.isScanning -> stringResource(R.string.status_scanning)
-        uiState.overallFreshness == ReadingFreshness.LIVE -> stringResource(R.string.status_live)
-        uiState.overallFreshness == ReadingFreshness.STALE -> stringResource(R.string.status_stale)
-        else -> stringResource(R.string.status_unavailable)
+    DisposableEffect(lifecycleOwner) {
+        onDashboardStarted()
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> onDashboardStarted()
+                Lifecycle.Event.ON_STOP -> onDashboardStopped()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            onDashboardStopped()
+        }
+    }
+
+    LaunchedEffect(
+        uiState.hasBlePermissions,
+        uiState.isBluetoothEnabled,
+        persisted.onboardingCompleted,
+        persisted.targetMacAddress,
+        uiState.isDiscoverySkipped
+    ) {
+        onDashboardStarted()
+    }
+
+    val statusLabel = when (uiState.dashboardStatus) {
+        DashboardTelemetryStatus.PERMISSION_NEEDED -> stringResource(R.string.status_permission_needed)
+        DashboardTelemetryStatus.BLUETOOTH_OFF -> stringResource(R.string.status_bluetooth_off)
+        DashboardTelemetryStatus.SEARCHING -> stringResource(R.string.status_scanning)
+        DashboardTelemetryStatus.LIVE -> stringResource(R.string.status_live)
+        DashboardTelemetryStatus.STALE -> stringResource(R.string.status_stale)
+        DashboardTelemetryStatus.UNAVAILABLE -> stringResource(R.string.status_unavailable)
+    }
+
+    val deviceSubtitle = if (uiState.hasConfiguredDevice || persisted.hasAnyBatteryData) {
+        persisted.deviceName.ifBlank { stringResource(R.string.dashboard_no_device_selected) }
+    } else {
+        stringResource(R.string.dashboard_no_device_selected)
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(NoiseColors.Surface)
-            .padding(contentPadding),
+            .padding(contentPadding)
+            .windowInsetsPadding(
+                WindowInsets.safeDrawing.only(
+                    WindowInsetsSides.Top + WindowInsetsSides.Horizontal
+                )
+            ),
         contentAlignment = Alignment.TopCenter
     ) {
         Column(
@@ -103,11 +154,17 @@ fun DashboardScreen(
         ) {
             // Header: NOISE BUDS + live connection indicator pill
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("dashboard_header"),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
                     Text(
                         text = stringResource(R.string.app_wordmark),
                         style = MaterialTheme.typography.titleMedium.copy(
@@ -118,7 +175,7 @@ fun DashboardScreen(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = persisted.deviceName,
+                        text = deviceSubtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -319,6 +376,13 @@ fun DashboardScreen(
             Spacer(modifier = Modifier.height(12.dp))
 
             // Subtle sync footer metadata
+            val footerMacText = if (uiState.hasConfiguredDevice || persisted.detectedMacAddress.isNotBlank()) {
+                persisted.detectedMacAddress
+                    .ifBlank { persisted.targetMacAddress }
+                    .ifBlank { stringResource(R.string.dashboard_no_device_selected) }
+            } else {
+                stringResource(R.string.dashboard_no_device_selected)
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -327,7 +391,7 @@ fun DashboardScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = persisted.detectedMacAddress.ifBlank { persisted.targetMacAddress },
+                    text = footerMacText,
                     style = MonoSmallStyle,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

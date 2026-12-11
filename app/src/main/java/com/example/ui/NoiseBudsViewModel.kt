@@ -25,6 +25,15 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+enum class DashboardTelemetryStatus {
+    PERMISSION_NEEDED,
+    BLUETOOTH_OFF,
+    SEARCHING,
+    LIVE,
+    STALE,
+    UNAVAILABLE
+}
+
 data class NoiseBudsUiState(
     val persisted: PersistedBudsState = PersistedBudsState(),
     val scanState: BleScanState = BleScanState.Idle,
@@ -32,6 +41,7 @@ data class NoiseBudsUiState(
     val selectedDiscoveryMac: String? = null,
     val isConnectingDevice: Boolean = false,
     val connectErrorMessage: String? = null,
+    val isDiscoverySkipped: Boolean = false,
     val diagnostics: BleDiagnosticsSnapshot = BleDiagnosticsSnapshot(),
     val hasBlePermissions: Boolean = false,
     val isBluetoothEnabled: Boolean = false,
@@ -39,6 +49,9 @@ data class NoiseBudsUiState(
 ) {
     val isScanning: Boolean
         get() = scanState is BleScanState.Scanning
+
+    val hasConfiguredDevice: Boolean
+        get() = !isDiscoverySkipped && persisted.hasConfiguredDevice
 
     val overallFreshness: ReadingFreshness
         get() = persisted.overallFreshness(nowMillis = nowMillis, requireLiveSession = true)
@@ -52,10 +65,31 @@ data class NoiseBudsUiState(
     val caseFreshness: ReadingFreshness
         get() = persisted.caseFreshness(nowMillis = nowMillis, requireLiveSession = true)
 
+    val dashboardStatus: DashboardTelemetryStatus
+        get() = resolveDashboardStatus(
+            hasBlePermissions = hasBlePermissions,
+            isBluetoothEnabled = isBluetoothEnabled,
+            isScanning = isScanning,
+            overallFreshness = overallFreshness
+        )
+
     val isRecentlySynced: Boolean
         get() = overallFreshness == ReadingFreshness.LIVE
 
     companion object {
+        fun resolveDashboardStatus(
+            hasBlePermissions: Boolean,
+            isBluetoothEnabled: Boolean,
+            isScanning: Boolean,
+            overallFreshness: ReadingFreshness
+        ): DashboardTelemetryStatus = when {
+            !hasBlePermissions -> DashboardTelemetryStatus.PERMISSION_NEEDED
+            !isBluetoothEnabled -> DashboardTelemetryStatus.BLUETOOTH_OFF
+            isScanning && overallFreshness != ReadingFreshness.LIVE -> DashboardTelemetryStatus.SEARCHING
+            overallFreshness == ReadingFreshness.LIVE -> DashboardTelemetryStatus.LIVE
+            overallFreshness == ReadingFreshness.STALE -> DashboardTelemetryStatus.STALE
+            else -> DashboardTelemetryStatus.UNAVAILABLE
+        }
         /**
          * Resolves the wall-clock instant used to evaluate freshness during reactive emissions.
          * Ensures a live BLE packet committed between periodic clock ticks is never compared
@@ -134,13 +168,15 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
         scannerManager.discoveredDevices,
         discoveryController.selectedDiscoveryMac,
         discoveryController.isConnecting,
-        discoveryController.connectError
-    ) { devices, selectedMac, isConnecting, connectError ->
+        discoveryController.connectError,
+        discoveryController.isDiscoverySkipped
+    ) { devices, selectedMac, isConnecting, connectError, isSkipped ->
         DiscoverySelectionSnapshot(
             devices = devices,
             selectedMac = selectedMac,
             isConnecting = isConnecting,
-            connectError = connectError
+            connectError = connectError,
+            isDiscoverySkipped = isSkipped
         )
     }
 
@@ -180,6 +216,7 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
             selectedDiscoveryMac = discoverySnap.selectedMac,
             isConnectingDevice = discoverySnap.isConnecting,
             connectErrorMessage = discoverySnap.connectError,
+            isDiscoverySkipped = discoverySnap.isDiscoverySkipped,
             diagnostics = diag,
             hasBlePermissions = sys.hasPermissions,
             isBluetoothEnabled = sys.btEnabled,
@@ -263,6 +300,40 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun skipFindDeviceForTesting(
+        isDebugBuild: Boolean,
+        onNavigateToDashboard: () -> Unit
+    ): Boolean = discoveryController.skipDiscoveryForTesting(
+        isDebugBuild = isDebugBuild,
+        onNavigateToDashboard = onNavigateToDashboard
+    )
+
+    /**
+     * Starts passive 0x4351 telemetry monitoring when entering Dashboard after real device
+     * onboarding or foreground resume, provided BLE permissions and Bluetooth are active.
+     * Skips auto-monitoring if user bypassed discovery via debug-only Skip Find Device.
+     */
+    fun onDashboardEntered() {
+        refreshSystemStatus()
+        viewModelScope.launch {
+            val persisted = repository.getCurrentState()
+            val skipped = discoveryController.isDiscoverySkipped.value
+            val shouldMonitor = shouldInitializeDashboardTelemetry(
+                isDiscoverySkipped = skipped,
+                persisted = persisted,
+                hasBlePermissions = _hasBlePermissions.value,
+                isBluetoothEnabled = _isBluetoothEnabled.value
+            )
+            if (shouldMonitor) {
+                scannerManager.ensureTelemetryMonitoring(caller = ScanCaller.DASHBOARD)
+            }
+        }
+    }
+
+    fun onDashboardStopped() {
+        scannerManager.stopScan(callerFilter = ScanCaller.DASHBOARD)
+    }
+
     fun stopScan() {
         scannerManager.stopScan()
     }
@@ -343,6 +414,21 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
         val devices: List<DiscoveredNoiseDevice>,
         val selectedMac: String?,
         val isConnecting: Boolean,
-        val connectError: String?
+        val connectError: String?,
+        val isDiscoverySkipped: Boolean
     )
+
+    companion object {
+        internal fun shouldInitializeDashboardTelemetry(
+            isDiscoverySkipped: Boolean,
+            persisted: PersistedBudsState,
+            hasBlePermissions: Boolean,
+            isBluetoothEnabled: Boolean
+        ): Boolean {
+            if (isDiscoverySkipped) return false
+            if (!persisted.hasConfiguredDevice) return false
+            if (!hasBlePermissions || !isBluetoothEnabled) return false
+            return persisted.autoScanEnabled || persisted.lastSyncedAt == 0L
+        }
+    }
 }

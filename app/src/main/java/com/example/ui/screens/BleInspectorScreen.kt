@@ -177,7 +177,7 @@ fun BleInspectorScreen(
                 Column(modifier = Modifier.padding(16.dp)) {
                     InspectorMetaRow(
                         label = stringResource(R.string.inspector_device_label),
-                        value = activePacket?.parsedDeviceName ?: persisted.deviceName
+                        value = (activePacket?.parsedDeviceName ?: persisted.deviceName).ifBlank { "--" }
                     )
                     HorizontalDivider(
                         modifier = Modifier.padding(vertical = 10.dp),
@@ -193,7 +193,7 @@ fun BleInspectorScreen(
                     )
                     InspectorMetaRow(
                         label = "Configured MAC",
-                        value = persisted.targetMacAddress
+                        value = persisted.targetMacAddress.ifBlank { "--" }
                     )
                     HorizontalDivider(
                         modifier = Modifier.padding(vertical = 10.dp),
