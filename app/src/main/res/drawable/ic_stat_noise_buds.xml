@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Minimal monochrome wireless earbuds silhouette for status bar notification -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M7.5,4C5.01,4 3,6.01 3,8.5C3,10.64 4.5,12.43 6.5,12.88V19C6.5,19.83 7.17,20.5 8,20.5C8.83,20.5 9.5,19.83 9.5,19V11.5H10.5C11.33,11.5 12,10.83 12,10V8.5C12,6.01 9.99,4 7.5,4ZM16.5,4C14.01,4 12,6.01 12,8.5V10C12,10.83 12.67,11.5 13.5,11.5H14.5V19C14.5,19.83 15.17,20.5 16,20.5C16.83,20.5 17.5,19.83 17.5,19V12.88C19.5,12.43 21,10.64 21,8.5C21,6.01 18.99,4 16.5,4Z" />
+</vector>

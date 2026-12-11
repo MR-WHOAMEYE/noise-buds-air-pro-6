@@ -1,0 +1,110 @@
+<resources>
+    <string name="app_name">Noise Buds</string>
+    <string name="app_wordmark">NOISE BUDS</string>
+    <string name="splash_subtitle">Your battery. At a glance.</string>
+
+    <!-- Welcome Screen -->
+    <string name="welcome_title">Meet your earbuds.</string>
+    <string name="welcome_description">Monitor your left bud, right bud and charging case battery in one place.</string>
+    <string name="welcome_cta">GET STARTED</string>
+    <string name="welcome_secondary">Built for Noise Air Buds Pro 6.</string>
+
+    <!-- Permissions Screen -->
+    <string name="permissions_title">Connect your earbuds.</string>
+    <string name="permissions_description">Allow Bluetooth access to discover and monitor your earbuds.</string>
+    <string name="permissions_cta">ALLOW BLUETOOTH</string>
+    <string name="permissions_open_settings">OPEN SETTINGS</string>
+    <string name="permissions_skip_for_now">CONTINUE WITHOUT SCAN</string>
+    <string name="permissions_secondary">Your battery data stays on your device.</string>
+    <string name="permissions_denied_hint">Bluetooth Nearby Devices access is required to scan 0x4351 battery packets without location tracking.</string>
+
+    <!-- Device Discovery Screen -->
+    <string name="discovery_title">Find your device.</string>
+    <string name="discovery_subtitle">Open your charging case lid to broadcast battery telemetry.</string>
+    <string name="discovery_status_available">Available</string>
+    <string name="discovery_status_scanning">Scanning for 0x4351…</string>
+    <string name="discovery_cta">CONNECT DEVICE</string>
+    <string name="discovery_rescan">SCAN AGAIN</string>
+
+    <!-- Main Dashboard -->
+    <string name="status_connected">Connected</string>
+    <string name="status_scanning">Scanning</string>
+    <string name="status_cached">Cached</string>
+    <string name="status_bluetooth_off">Bluetooth Off</string>
+    <string name="status_permission_needed">Permission Needed</string>
+
+    <string name="card_left_bud">LEFT BUD</string>
+    <string name="card_right_bud">RIGHT BUD</string>
+    <string name="card_charging_case">CHARGING CASE</string>
+
+    <string name="charge_state_charging">Charging</string>
+    <string name="charge_state_not_charging">Not Charging</string>
+    <string name="charge_state_available">Battery Available</string>
+    <string name="charge_state_unknown">Waiting for signal</string>
+    <string name="charge_state_last_detected">Last detected</string>
+
+    <string name="action_scan_now">SCAN NOW</string>
+    <string name="action_scanning">SCANNING…</string>
+    <string name="last_sync_never">No telemetry captured yet</string>
+
+    <!-- Bottom Navigation -->
+    <string name="nav_home">HOME</string>
+    <string name="nav_device">DEVICE</string>
+    <string name="nav_settings">SETTINGS</string>
+
+    <!-- Detail Screens -->
+    <string name="detail_left_earbud">Left Earbud</string>
+    <string name="detail_right_earbud">Right Earbud</string>
+    <string name="detail_charging_case">Charging Case</string>
+    <string name="detail_case_closed_label">CLOSED CASE</string>
+    <string name="detail_case_open_label">OPEN CASE</string>
+    <string name="detail_battery_history">BATTERY HISTORY</string>
+    <string name="detail_history_empty">Open the case lid and scan to build a local battery history curve.</string>
+    <string name="detail_back_cd">Navigate back</string>
+
+    <!-- Raw BLE Inspector -->
+    <string name="inspector_title">BLE Inspector</string>
+    <string name="inspector_device_label">Device</string>
+    <string name="inspector_service_uuid_label">Service UUID</string>
+    <string name="inspector_mac_label">Address</string>
+    <string name="inspector_rssi_label">Signal</string>
+    <string name="inspector_decoded_section">DECODED VALUES</string>
+    <string name="inspector_payload_section">0x4351 SERVICE PAYLOAD</string>
+    <string name="inspector_raw_adv_section">RAW ADVERTISEMENT DATA</string>
+    <string name="inspector_copy_hex">COPY HEX</string>
+    <string name="inspector_copied">Hex payload copied</string>
+    <string name="inspector_test_sample">VERIFY PROTOCOL DECODER</string>
+    <string name="inspector_no_packet">No 0x4351 packet captured yet. Tap Scan Now with the earbud case lid open.</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_section_device">DEVICE</string>
+    <string name="settings_section_calibration">CALIBRATION</string>
+    <string name="settings_section_monitoring">MONITORING</string>
+    <string name="settings_section_debugging">DEBUGGING</string>
+    <string name="settings_section_about">ABOUT</string>
+
+    <string name="settings_device_name">Noise Air Buds Pro 6</string>
+    <string name="settings_device_address">Device address</string>
+    <string name="settings_swap_lr">Swap Left / Right</string>
+    <string name="settings_swap_lr_desc">Invert decoded 0x11 and 0x12/0x13 channels</string>
+    <string name="settings_background_monitoring">Background monitoring</string>
+    <string name="settings_background_monitoring_desc">Persistent low-priority battery notification</string>
+    <string name="settings_auto_scan">Automatic scan</string>
+    <string name="settings_auto_scan_desc">Scan burst on Bluetooth connect or lid open</string>
+    <string name="settings_scan_duration">Scan duration</string>
+    <string name="settings_raw_inspector">Raw BLE Inspector</string>
+    <string name="settings_raw_inspector_desc">Inspect 0x4351 hex frames and TLV tags</string>
+    <string name="settings_clear_cache">Clear cached data</string>
+    <string name="settings_clear_cache_desc">Remove stored percentages and history</string>
+    <string name="settings_app_version">App version</string>
+    <string name="settings_privacy">Privacy</string>
+    <string name="settings_privacy_desc">100% on-device · Zero cloud or location tracking</string>
+
+    <!-- Widgets & Notification -->
+    <string name="widget_name_4x1">Noise Buds (4×1)</string>
+    <string name="widget_name_2x1">Noise Buds (2×1)</string>
+    <string name="widget_description">Monochrome live battery monitor for Noise Air Buds Pro 6 Left, Right, and Charging Case.</string>
+    <string name="notification_channel_name">Noise Buds Battery Monitor</string>
+    <string name="notification_channel_desc">Shows live Left, Right, and Charging Case battery levels for Noise Air Buds Pro 6.</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "Noise Buds",
+  "description": "Passive BLE battery monitor and Jetpack Glance home screen widget for Noise Air Buds Pro 6.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
