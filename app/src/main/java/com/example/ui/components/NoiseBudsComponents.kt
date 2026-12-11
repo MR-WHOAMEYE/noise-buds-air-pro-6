@@ -63,6 +63,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.ReadingFreshness
 import com.example.ui.theme.MonoSmallStyle
 import com.example.ui.theme.NoiseColors
 import kotlin.math.abs
@@ -352,7 +353,7 @@ fun MonochromeBatteryCard(
                 verticalAlignment = Alignment.Bottom
             ) {
                 Text(
-                    text = percentage?.let { "$it%" } ?: "--%",
+                    text = percentage?.let { "$it%" } ?: "--",
                     style = MaterialTheme.typography.displayLarge,
                     color = if (percentage != null) {
                         MaterialTheme.colorScheme.onSurface
@@ -514,7 +515,7 @@ fun StatusPillBadge(
  * Formats relative timestamps cleanly for cards and widget metadata.
  */
 fun formatRelativeTimestamp(timestampMillis: Long, nowMillis: Long): String {
-    if (timestampMillis <= 0L) return "Not detected yet"
+    if (timestampMillis <= 0L) return "Unavailable"
     val diffSec = ((nowMillis - timestampMillis) / 1000L).coerceAtLeast(0L)
     return when {
         diffSec < 45 -> "Last updated just now"
@@ -526,8 +527,18 @@ fun formatRelativeTimestamp(timestampMillis: Long, nowMillis: Long): String {
     }
 }
 
+fun formatFreshnessTimestamp(
+    timestampMillis: Long,
+    nowMillis: Long,
+    freshness: ReadingFreshness
+): String = when (freshness) {
+    ReadingFreshness.UNAVAILABLE -> "Unavailable"
+    ReadingFreshness.LIVE -> "Live · ${formatRelativeTimestamp(timestampMillis, nowMillis)}"
+    ReadingFreshness.STALE -> "Stale · ${formatRelativeTimestamp(timestampMillis, nowMillis)}"
+}
+
 fun formatCompactSyncTime(timestampMillis: Long, nowMillis: Long): String {
-    if (timestampMillis <= 0L) return "Never"
+    if (timestampMillis <= 0L) return "--"
     val diffSec = ((nowMillis - timestampMillis) / 1000L).coerceAtLeast(0L)
     return when {
         diffSec < 60 -> "Just now"

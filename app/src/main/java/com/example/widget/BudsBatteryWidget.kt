@@ -27,7 +27,6 @@ import androidx.glance.layout.Box
 import androidx.glance.layout.Column
 import androidx.glance.layout.Row
 import androidx.glance.layout.Spacer
-import androidx.glance.layout.fillMaxHeight
 import androidx.glance.layout.fillMaxSize
 import androidx.glance.layout.fillMaxWidth
 import androidx.glance.layout.height
@@ -43,6 +42,8 @@ import com.example.R
 import com.example.ble.NoiseBleScannerManager
 import com.example.data.BatteryRepository
 import com.example.data.PersistedBudsState
+import com.example.data.ReadingFreshness
+import com.example.data.RefreshOutcomeStatus
 import com.example.ui.components.formatCompactSyncTime
 
 private object WidgetColors {
@@ -56,6 +57,7 @@ private object WidgetColors {
 /**
  * Pure-black charcoal monochrome Jetpack Glance widget supporting both 2x1 compact and 4x1 wide
  * responsive layouts with tap-to-open and tap-to-refresh passive BLE scan bursts.
+ * Observes the same [BatteryRepository] data source as the main Dashboard.
  */
 class BudsBatteryWidget : GlanceAppWidget() {
 
@@ -119,7 +121,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
                     modifier = GlanceModifier.defaultWeight()
                 )
                 Text(
-                    text = formatCompactSyncTime(state.lastSyncedAt, nowMillis),
+                    text = formatWidgetStatus(state = state, nowMillis = nowMillis, compact = true),
                     style = TextStyle(
                         color = WidgetColors.Muted,
                         fontSize = 9.sp
@@ -182,11 +184,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
                     modifier = GlanceModifier.defaultWeight()
                 )
                 Text(
-                    text = if (state.lastSyncedAt > 0L) {
-                        "Synced ${formatCompactSyncTime(state.lastSyncedAt, nowMillis)}"
-                    } else {
-                        "Tap refresh"
-                    },
+                    text = formatWidgetStatus(state = state, nowMillis = nowMillis, compact = false),
                     style = TextStyle(
                         color = WidgetColors.Muted,
                         fontSize = 10.sp
@@ -251,7 +249,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
             Text(
                 text = formatPercent(percent, charging),
                 style = TextStyle(
-                    color = WidgetColors.OnSurface,
+                    color = if (percent != null) WidgetColors.OnSurface else WidgetColors.Muted,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold
                 )
@@ -285,7 +283,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
                 Text(
                     text = formatPercent(percent, charging),
                     style = TextStyle(
-                        color = WidgetColors.OnSurface,
+                        color = if (percent != null) WidgetColors.OnSurface else WidgetColors.Muted,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold
                     )
@@ -312,20 +310,62 @@ class BudsBatteryWidget : GlanceAppWidget() {
         }
     }
 
-    private fun formatPercent(percent: Int?, charging: Boolean): String {
-        val value = percent ?: return "--%"
-        return if (charging) "$value%+" else "$value%"
-    }
-
     companion object {
         private val COMPACT_2X1 = DpSize(110.dp, 56.dp)
         private val WIDE_4X1 = DpSize(250.dp, 72.dp)
+        private const val REFRESH_FEEDBACK_WINDOW_MS = 20_000L
+
+        internal fun formatPercent(percent: Int?, charging: Boolean): String {
+            val value = percent ?: return "--"
+            return if (charging) "$value%+" else "$value%"
+        }
+
+        internal fun formatWidgetStatus(
+            state: PersistedBudsState,
+            nowMillis: Long,
+            compact: Boolean
+        ): String {
+            val refreshAge = if (state.lastRefreshAt > 0L) (nowMillis - state.lastRefreshAt) else Long.MAX_VALUE
+            val recentRefresh = refreshAge in 0L..REFRESH_FEEDBACK_WINDOW_MS
+            val freshness = state.overallFreshness(nowMillis = nowMillis, requireLiveSession = false)
+
+            if (state.lastRefreshStatus == RefreshOutcomeStatus.SCANNING && recentRefresh) {
+                return "Scanning…"
+            }
+            if (recentRefresh) {
+                when (state.lastRefreshStatus) {
+                    RefreshOutcomeStatus.BLUETOOTH_OFF -> return if (compact) "BT Off" else "Bluetooth Off"
+                    RefreshOutcomeStatus.PERMISSION_MISSING -> return if (compact) "No Perm" else "Permission Needed"
+                    RefreshOutcomeStatus.NO_FRESH_DATA -> {
+                        return if (state.hasAnyBatteryData) {
+                            if (compact) "Stale" else "No fresh BLE · Stale"
+                        } else {
+                            if (compact) "No BLE" else "No fresh BLE"
+                        }
+                    }
+                    RefreshOutcomeStatus.ERROR -> return if (compact) "Error" else "Scan Error"
+                    else -> Unit
+                }
+            }
+
+            return when (freshness) {
+                ReadingFreshness.LIVE -> {
+                    val time = formatCompactSyncTime(state.lastSyncedAt, nowMillis)
+                    if (compact) time else "Live · $time"
+                }
+                ReadingFreshness.STALE -> {
+                    val time = formatCompactSyncTime(state.lastSyncedAt, nowMillis)
+                    if (compact) "Stale" else "Stale · $time"
+                }
+                ReadingFreshness.UNAVAILABLE -> if (compact) "--" else "Unavailable"
+            }
+        }
     }
 }
 
 /**
- * Zero-argument Glance ActionCallback that runs a quick passive BLE scan burst and updates all
- * active Noise Buds home screen widgets. Never starts a Foreground Service from background.
+ * Zero-argument Glance ActionCallback that initiates a real passive BLE scan burst, records
+ * whether fresh telemetry arrived from the configured earbuds MAC, and updates all active widgets.
  */
 class RefreshBatteryWidgetAction : ActionCallback {
     override suspend fun onAction(
@@ -334,7 +374,7 @@ class RefreshBatteryWidgetAction : ActionCallback {
         parameters: ActionParameters
     ) {
         val scanner = NoiseBleScannerManager.getInstance(context)
-        scanner.runQuickScanBurst(durationSeconds = 5)
+        scanner.runQuickScanBurst(durationSeconds = 6)
         WidgetUpdater.refreshAll(context)
     }
 }

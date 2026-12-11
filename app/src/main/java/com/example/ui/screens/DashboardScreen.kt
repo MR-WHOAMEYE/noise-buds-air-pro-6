@@ -44,6 +44,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.ble.BleScanState
+import com.example.data.ReadingFreshness
+import com.example.data.RefreshOutcomeStatus
 import com.example.ui.NoiseBudsUiState
 import com.example.ui.components.MonochromeBatteryCard
 import com.example.ui.components.NoiseHaptics
@@ -51,7 +53,7 @@ import com.example.ui.components.NoisePrimaryButton
 import com.example.ui.components.ParallaxHardwareRender
 import com.example.ui.components.StatusPillBadge
 import com.example.ui.components.formatCompactSyncTime
-import com.example.ui.components.formatRelativeTimestamp
+import com.example.ui.components.formatFreshnessTimestamp
 import com.example.ui.theme.MonoSmallStyle
 import com.example.ui.theme.NoiseColors
 
@@ -79,9 +81,9 @@ fun DashboardScreen(
         !uiState.hasBlePermissions -> stringResource(R.string.status_permission_needed)
         !uiState.isBluetoothEnabled -> stringResource(R.string.status_bluetooth_off)
         uiState.isScanning -> stringResource(R.string.status_scanning)
-        uiState.isRecentlySynced -> stringResource(R.string.status_connected)
-        persisted.hasAnyBatteryData -> stringResource(R.string.status_cached)
-        else -> stringResource(R.string.status_connected)
+        uiState.overallFreshness == ReadingFreshness.LIVE -> stringResource(R.string.status_live)
+        uiState.overallFreshness == ReadingFreshness.STALE -> stringResource(R.string.status_stale)
+        else -> stringResource(R.string.status_unavailable)
     }
 
     Box(
@@ -123,7 +125,7 @@ fun DashboardScreen(
 
                 StatusPillBadge(
                     label = statusLabel,
-                    isActive = uiState.isRecentlySynced || (uiState.hasBlePermissions && uiState.isBluetoothEnabled),
+                    isActive = uiState.overallFreshness == ReadingFreshness.LIVE,
                     isPulsing = uiState.isScanning
                 )
             }
@@ -227,10 +229,22 @@ fun DashboardScreen(
                 isCharging = persisted.leftCharging,
                 statusText = when {
                     persisted.leftPercent == null -> stringResource(R.string.charge_state_unknown)
+                    uiState.leftFreshness == ReadingFreshness.STALE -> {
+                        val base = if (persisted.leftCharging) {
+                            stringResource(R.string.charge_state_charging)
+                        } else {
+                            stringResource(R.string.charge_state_not_charging)
+                        }
+                        "Stale · $base"
+                    }
                     persisted.leftCharging -> stringResource(R.string.charge_state_charging)
                     else -> stringResource(R.string.charge_state_not_charging)
                 },
-                lastUpdatedText = formatRelativeTimestamp(persisted.leftUpdatedAt, uiState.nowMillis),
+                lastUpdatedText = formatFreshnessTimestamp(
+                    timestampMillis = persisted.leftUpdatedAt,
+                    nowMillis = uiState.nowMillis,
+                    freshness = uiState.leftFreshness
+                ),
                 testTagName = "left_bud_card",
                 onClick = onOpenLeftBudDetail
             )
@@ -244,10 +258,22 @@ fun DashboardScreen(
                 isCharging = persisted.rightCharging,
                 statusText = when {
                     persisted.rightPercent == null -> stringResource(R.string.charge_state_unknown)
+                    uiState.rightFreshness == ReadingFreshness.STALE -> {
+                        val base = if (persisted.rightCharging) {
+                            stringResource(R.string.charge_state_charging)
+                        } else {
+                            stringResource(R.string.charge_state_not_charging)
+                        }
+                        "Stale · $base"
+                    }
                     persisted.rightCharging -> stringResource(R.string.charge_state_charging)
                     else -> stringResource(R.string.charge_state_not_charging)
                 },
-                lastUpdatedText = formatRelativeTimestamp(persisted.rightUpdatedAt, uiState.nowMillis),
+                lastUpdatedText = formatFreshnessTimestamp(
+                    timestampMillis = persisted.rightUpdatedAt,
+                    nowMillis = uiState.nowMillis,
+                    freshness = uiState.rightFreshness
+                ),
                 testTagName = "right_bud_card",
                 onClick = onOpenRightBudDetail
             )
@@ -261,10 +287,22 @@ fun DashboardScreen(
                 isCharging = persisted.caseCharging,
                 statusText = when {
                     persisted.casePercent == null -> stringResource(R.string.charge_state_unknown)
+                    uiState.caseFreshness == ReadingFreshness.STALE -> {
+                        val base = if (persisted.caseCharging) {
+                            stringResource(R.string.charge_state_charging)
+                        } else {
+                            stringResource(R.string.charge_state_last_detected)
+                        }
+                        "Stale · $base"
+                    }
                     persisted.caseCharging -> stringResource(R.string.charge_state_charging)
                     else -> stringResource(R.string.charge_state_available)
                 },
-                lastUpdatedText = formatRelativeTimestamp(persisted.caseUpdatedAt, uiState.nowMillis),
+                lastUpdatedText = formatFreshnessTimestamp(
+                    timestampMillis = persisted.caseUpdatedAt,
+                    nowMillis = uiState.nowMillis,
+                    freshness = uiState.caseFreshness
+                ),
                 testTagName = "charging_case_card",
                 onClick = onOpenCaseDetail
             )
@@ -295,27 +333,42 @@ fun DashboardScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = persisted.detectedMacAddress,
+                    text = persisted.detectedMacAddress.ifBlank { persisted.targetMacAddress },
                     style = MonoSmallStyle,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = if (persisted.lastSyncedAt > 0L) {
-                        "Synced ${formatCompactSyncTime(persisted.lastSyncedAt, uiState.nowMillis)}"
-                    } else {
-                        stringResource(R.string.last_sync_never)
+                    text = when (uiState.overallFreshness) {
+                        ReadingFreshness.LIVE -> "Live · ${formatCompactSyncTime(persisted.lastSyncedAt, uiState.nowMillis)}"
+                        ReadingFreshness.STALE -> "Stale · ${formatCompactSyncTime(persisted.lastSyncedAt, uiState.nowMillis)}"
+                        ReadingFreshness.UNAVAILABLE -> stringResource(R.string.last_sync_never)
                     },
                     style = MonoSmallStyle,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
-            if (uiState.scanState is BleScanState.Error) {
+            val scanFeedbackText = when (val state = uiState.scanState) {
+                is BleScanState.Completed -> state.message
+                is BleScanState.Error -> state.message
+                else -> if (persisted.lastRefreshStatus == RefreshOutcomeStatus.NO_FRESH_DATA &&
+                    persisted.lastRefreshMessage.isNotBlank()
+                ) {
+                    persisted.lastRefreshMessage
+                } else {
+                    null
+                }
+            }
+
+            if (!scanFeedbackText.isNullOrBlank()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = uiState.scanState.message,
+                    text = scanFeedbackText,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .padding(horizontal = 4.dp)
+                        .testTag("scan_feedback_text")
                 )
             }
 

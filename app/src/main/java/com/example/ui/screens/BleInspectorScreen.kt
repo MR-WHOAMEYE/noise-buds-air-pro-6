@@ -42,7 +42,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -63,7 +62,6 @@ import com.example.R
 import com.example.ble.NoiseBleDecoder
 import com.example.ui.NoiseBudsUiState
 import com.example.ui.components.NoiseHaptics
-import com.example.ui.components.StatusPillBadge
 import com.example.ui.theme.MonoMediumStyle
 import com.example.ui.theme.MonoSmallStyle
 import com.example.ui.theme.NoiseColors
@@ -77,8 +75,7 @@ import com.example.ui.theme.NoiseColors
 fun BleInspectorScreen(
     uiState: NoiseBudsUiState,
     onBack: () -> Unit,
-    onTriggerScan: () -> Unit,
-    onToggleDiagnosticSample: () -> Unit
+    onTriggerScan: () -> Unit
 ) {
     val scrollState = rememberScrollState()
     val context = LocalContext.current
@@ -93,9 +90,7 @@ fun BleInspectorScreen(
         label = "raw_accordion_chevron"
     )
 
-    // Use live captured payload when available; allow explicit diagnostic decoder verification mode
-    val isDiagnosticMode = uiState.diagnosticSamplePacket != null
-    val liveDecoded = remember(persisted.lastServicePayloadHex) {
+    val activePacket = remember(persisted.lastServicePayloadHex, persisted.lastRawAdvertisementHex) {
         if (persisted.lastServicePayloadHex.isBlank()) {
             null
         } else {
@@ -107,8 +102,6 @@ fun BleInspectorScreen(
             )
         }
     }
-
-    val activePacket = uiState.diagnosticSamplePacket ?: liveDecoded
 
     Box(
         modifier = Modifier
@@ -171,14 +164,6 @@ fun BleInspectorScreen(
                 }
             }
 
-            if (isDiagnosticMode) {
-                Spacer(modifier = Modifier.height(6.dp))
-                StatusPillBadge(
-                    label = "Diagnostic Reference Frame (Read-Only)",
-                    isActive = true
-                )
-            }
-
             Spacer(modifier = Modifier.height(14.dp))
 
             // Device & UUID technical metadata panel
@@ -207,7 +192,7 @@ fun BleInspectorScreen(
                     )
                     InspectorMetaRow(
                         label = stringResource(R.string.inspector_mac_label),
-                        value = persisted.detectedMacAddress
+                        value = persisted.detectedMacAddress.ifBlank { "${persisted.targetMacAddress} (Configured)" }
                     )
                     HorizontalDivider(
                         modifier = Modifier.padding(vertical = 10.dp),
@@ -252,9 +237,12 @@ fun BleInspectorScreen(
                                     color = NoiseColors.OutlineVariant
                                 )
                             }
-                            val pctDisplay = entry.percentage?.let { pct ->
-                                if (entry.isCharging) "$pct% (Charging +0x40)" else "$pct%"
-                            } ?: "Disconnected (0xFF)"
+                            val pctDisplay = when {
+                                entry.percentage != null && entry.isCharging -> "${entry.percentage}% (Charging +0x40)"
+                                entry.percentage != null -> "${entry.percentage}%"
+                                entry.isInvalidByte -> "Invalid (0x%02X)".format(entry.rawValue)
+                                else -> "Disconnected (0xFF)"
+                            }
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -424,31 +412,6 @@ fun BleInspectorScreen(
                         }
                     }
                 }
-            }
-
-            Spacer(modifier = Modifier.height(14.dp))
-
-            // Protocol decoder self-test toggle (explicitly diagnostic, never alters persisted live data)
-            TextButton(
-                onClick = {
-                    NoiseHaptics.tap(view)
-                    copiedNotice = false
-                    onToggleDiagnosticSample()
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .minimumInteractiveComponentSize()
-                    .testTag("verify_protocol_decoder_button")
-            ) {
-                Text(
-                    text = if (isDiagnosticMode) {
-                        "EXIT DIAGNOSTIC FRAME VIEW"
-                    } else {
-                        stringResource(R.string.inspector_test_sample)
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
 
             Spacer(modifier = Modifier.height(20.dp))

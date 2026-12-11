@@ -13,10 +13,12 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.ParcelUuid
-import android.util.Log
 import androidx.core.content.ContextCompat
+import com.example.ble.NoiseBleDecoder.toHexString
 import com.example.data.BatteryRepository
+import com.example.data.RefreshOutcomeStatus
 import com.example.widget.WidgetUpdater
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -26,6 +28,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class DiscoveredNoiseDevice(
     val name: String,
@@ -38,16 +42,31 @@ data class DiscoveredNoiseDevice(
 sealed interface BleScanState {
     data object Idle : BleScanState
     data class Scanning(val remainingSeconds: Int) : BleScanState
+    data class Completed(
+        val freshDataReceived: Boolean,
+        val message: String,
+        val completedAtMillis: Long
+    ) : BleScanState
     data object PermissionMissing : BleScanState
     data object BluetoothDisabled : BleScanState
     data class Error(val message: String) : BleScanState
 }
 
+sealed interface ScanBurstOutcome {
+    data class FreshDataReceived(val receivedAtMillis: Long, val macAddress: String) : ScanBurstOutcome
+    data class NoAdvertisementFound(val targetMac: String) : ScanBurstOutcome
+    data object PermissionMissing : ScanBurstOutcome
+    data object BluetoothDisabled : ScanBurstOutcome
+    data class Error(val message: String) : ScanBurstOutcome
+}
+
 /**
  * Passive BLE scanner for Noise Air Buds Pro 6.
  *
- * Filters on Service Data UUID 0x4351 (header prefix 01 01 00 06) and optionally the user's saved
- * MAC address so telemetry is captured with zero active GATT connection and minimal battery drain.
+ * Strictly persists telemetry ONLY when a valid 0x4351 Service Data advertisement is decoded
+ * from the configured earbuds MAC address. Avoids brittle hardware ServiceData mask filtering
+ * on Android/Vivo OEM controllers by filtering on MAC address in telemetry mode and validating
+ * Service UUID 0x4351 + header + TLV strictly in software.
  */
 class NoiseBleScannerManager private constructor(context: Context) {
 
@@ -64,6 +83,7 @@ class NoiseBleScannerManager private constructor(context: Context) {
     private var activeCallback: ScanCallback? = null
     private var activeScanner: BluetoothLeScanner? = null
     private var timeoutJob: Job? = null
+    private val freshPacketReceivedInBurst = AtomicBoolean(false)
 
     fun hasBleScanPermissions(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -106,12 +126,23 @@ class NoiseBleScannerManager private constructor(context: Context) {
     }
 
     /**
-     * Starts a bounded passive BLE scan burst. Automatically stops after [durationSeconds].
+     * Starts a bounded passive BLE scan burst. Automatically stops after [durationSeconds] and
+     * explicitly reports whether a fresh valid 0x4351 packet was received from the configured MAC.
      */
     @SuppressLint("MissingPermission")
-    fun startScanBurst(durationSeconds: Int? = null) {
+    fun startScanBurst(
+        durationSeconds: Int? = null,
+        discoveryMode: Boolean = false
+    ) {
         if (!hasBleScanPermissions()) {
             _scanState.value = BleScanState.PermissionMissing
+            scope.launch {
+                repository.recordRefreshOutcome(
+                    status = RefreshOutcomeStatus.PERMISSION_MISSING,
+                    message = "Bluetooth scan permission required"
+                )
+                WidgetUpdater.refreshAll(appContext)
+            }
             return
         }
 
@@ -120,23 +151,42 @@ class NoiseBleScannerManager private constructor(context: Context) {
         val adapter: BluetoothAdapter? = bluetoothManager?.adapter
         if (adapter == null || !adapter.isEnabled) {
             _scanState.value = BleScanState.BluetoothDisabled
+            scope.launch {
+                repository.recordRefreshOutcome(
+                    status = RefreshOutcomeStatus.BLUETOOTH_OFF,
+                    message = "Bluetooth is turned off"
+                )
+                WidgetUpdater.refreshAll(appContext)
+            }
             return
         }
 
         val scanner = adapter.bluetoothLeScanner
         if (scanner == null) {
-            _scanState.value = BleScanState.Error("BLE scanner unavailable on this device.")
+            val msg = "BLE scanner unavailable on this device."
+            _scanState.value = BleScanState.Error(msg)
+            scope.launch {
+                repository.recordRefreshOutcome(RefreshOutcomeStatus.ERROR, msg)
+                WidgetUpdater.refreshAll(appContext)
+            }
             return
         }
 
-        stopScan()
+        stopScan(preserveFinalState = false)
 
         scope.launch {
             val prefs = repository.getCurrentState()
             val burstSeconds = (durationSeconds ?: prefs.scanDurationSeconds).coerceIn(5, 60)
             val savedMac = prefs.targetMacAddress.trim().uppercase()
 
-            val filters = buildScanFilters(savedMac)
+            freshPacketReceivedInBurst.set(false)
+            repository.recordRefreshOutcome(
+                status = RefreshOutcomeStatus.SCANNING,
+                message = "Scanning for 0x4351 from $savedMac"
+            )
+            WidgetUpdater.refreshAll(appContext)
+
+            val filters = buildScanFilters(savedMac = savedMac, discoveryMode = discoveryMode)
             val settings = ScanSettings.Builder()
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                 .setReportDelay(0L)
@@ -144,33 +194,61 @@ class NoiseBleScannerManager private constructor(context: Context) {
 
             val callback = object : ScanCallback() {
                 override fun onScanResult(callbackType: Int, result: ScanResult) {
-                    handleScanResult(result, savedMac)
+                    handleScanResult(
+                        result = result,
+                        savedMac = savedMac,
+                        discoveryMode = discoveryMode,
+                        onFreshPacketPersisted = null
+                    )
                 }
 
                 override fun onBatchScanResults(results: MutableList<ScanResult>) {
-                    results.forEach { handleScanResult(it, savedMac) }
+                    results.forEach {
+                        handleScanResult(
+                            result = it,
+                            savedMac = savedMac,
+                            discoveryMode = discoveryMode,
+                            onFreshPacketPersisted = null
+                        )
+                    }
                 }
 
                 override fun onScanFailed(errorCode: Int) {
-                    Log.w(TAG, "BLE scan failed with code: $errorCode")
-                    _scanState.value = BleScanState.Error("BLE scan failed (code $errorCode)")
-                    stopScan(preserveError = true)
+                    val msg = "BLE scan failed (code $errorCode)"
+                    BlePipelineLogger.warn(msg)
+                    _scanState.value = BleScanState.Error(msg)
+                    stopScan(preserveFinalState = true)
+                    scope.launch {
+                        repository.recordRefreshOutcome(RefreshOutcomeStatus.ERROR, msg)
+                        WidgetUpdater.refreshAll(appContext)
+                    }
                 }
             }
 
             activeScanner = scanner
             activeCallback = callback
             _scanState.value = BleScanState.Scanning(remainingSeconds = burstSeconds)
+            BlePipelineLogger.info(
+                "scan_start mode=${if (discoveryMode) "DISCOVERY" else "TELEMETRY"} targetMac=$savedMac durationSec=$burstSeconds filters=${filters.size}"
+            )
 
             try {
                 scanner.startScan(filters, settings, callback)
             } catch (e: SecurityException) {
-                Log.e(TAG, "Missing Bluetooth scan permission", e)
+                BlePipelineLogger.warn("scan_start_failed reason=\"Missing Bluetooth scan permission\"")
                 _scanState.value = BleScanState.PermissionMissing
+                repository.recordRefreshOutcome(
+                    RefreshOutcomeStatus.PERMISSION_MISSING,
+                    "Bluetooth scan permission required"
+                )
+                WidgetUpdater.refreshAll(appContext)
                 return@launch
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to start BLE scan", e)
-                _scanState.value = BleScanState.Error(e.message ?: "Unable to start BLE scan")
+                val msg = e.message ?: "Unable to start BLE scan"
+                BlePipelineLogger.warn("scan_start_failed reason=\"$msg\"")
+                _scanState.value = BleScanState.Error(msg)
+                repository.recordRefreshOutcome(RefreshOutcomeStatus.ERROR, msg)
+                WidgetUpdater.refreshAll(appContext)
                 return@launch
             }
 
@@ -179,23 +257,186 @@ class NoiseBleScannerManager private constructor(context: Context) {
                     _scanState.value = BleScanState.Scanning(remainingSeconds = remaining)
                     delay(1000L)
                 }
-                stopScan()
+                val gotFresh = freshPacketReceivedInBurst.get()
+                val completedAt = System.currentTimeMillis()
+                val summary = if (gotFresh) {
+                    "Fresh telemetry received from $savedMac"
+                } else {
+                    "No valid 0x4351 packet received from $savedMac"
+                }
+                BlePipelineLogger.info("scan_complete freshDataReceived=$gotFresh targetMac=$savedMac")
+                _scanState.value = BleScanState.Completed(
+                    freshDataReceived = gotFresh,
+                    message = summary,
+                    completedAtMillis = completedAt
+                )
+                stopScan(preserveFinalState = true)
+                repository.recordRefreshOutcome(
+                    status = if (gotFresh) RefreshOutcomeStatus.FRESH_DATA_RECEIVED else RefreshOutcomeStatus.NO_FRESH_DATA,
+                    message = summary,
+                    timestampMillis = completedAt
+                )
+                WidgetUpdater.refreshAll(appContext)
             }
         }
     }
 
     /**
-     * Suspends for a brief scan window (ideal for Glance Widget tap-to-refresh).
+     * Suspends for a real passive BLE scan burst (ideal for Glance Widget tap-to-refresh).
+     * Completes early as soon as a valid 0x4351 packet from the configured MAC is persisted,
+     * or returns [ScanBurstOutcome.NoAdvertisementFound] after [durationSeconds].
      */
-    suspend fun runQuickScanBurst(durationSeconds: Int = 5) {
-        if (!hasBleScanPermissions() || !isBluetoothEnabled()) return
-        startScanBurst(durationSeconds = durationSeconds)
-        delay(durationSeconds * 1000L)
-        stopScan()
+    @SuppressLint("MissingPermission")
+    suspend fun runQuickScanBurst(durationSeconds: Int = 6): ScanBurstOutcome {
+        if (!hasBleScanPermissions()) {
+            _scanState.value = BleScanState.PermissionMissing
+            repository.recordRefreshOutcome(
+                RefreshOutcomeStatus.PERMISSION_MISSING,
+                "Bluetooth permission required"
+            )
+            WidgetUpdater.refreshAll(appContext)
+            return ScanBurstOutcome.PermissionMissing
+        }
+
+        val bluetoothManager =
+            appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter: BluetoothAdapter? = bluetoothManager?.adapter
+        if (adapter == null || !adapter.isEnabled) {
+            _scanState.value = BleScanState.BluetoothDisabled
+            repository.recordRefreshOutcome(
+                RefreshOutcomeStatus.BLUETOOTH_OFF,
+                "Bluetooth is turned off"
+            )
+            WidgetUpdater.refreshAll(appContext)
+            return ScanBurstOutcome.BluetoothDisabled
+        }
+
+        val scanner = adapter.bluetoothLeScanner
+        if (scanner == null) {
+            val msg = "BLE scanner unavailable"
+            _scanState.value = BleScanState.Error(msg)
+            repository.recordRefreshOutcome(RefreshOutcomeStatus.ERROR, msg)
+            WidgetUpdater.refreshAll(appContext)
+            return ScanBurstOutcome.Error(msg)
+        }
+
+        stopScan(preserveFinalState = false)
+
+        val prefs = repository.getCurrentState()
+        val savedMac = prefs.targetMacAddress.trim().uppercase()
+        val burstSeconds = durationSeconds.coerceIn(3, 15)
+        val freshDeferred = CompletableDeferred<Long>()
+        freshPacketReceivedInBurst.set(false)
+
+        repository.recordRefreshOutcome(
+            status = RefreshOutcomeStatus.SCANNING,
+            message = "Scanning for $savedMac"
+        )
+        WidgetUpdater.refreshAll(appContext)
+
+        val filters = buildScanFilters(savedMac = savedMac, discoveryMode = false)
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .setReportDelay(0L)
+            .build()
+
+        val callback = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult) {
+                handleScanResult(
+                    result = result,
+                    savedMac = savedMac,
+                    discoveryMode = false,
+                    onFreshPacketPersisted = { persistedAt ->
+                        if (!freshDeferred.isCompleted) {
+                            freshDeferred.complete(persistedAt)
+                        }
+                    }
+                )
+            }
+
+            override fun onBatchScanResults(results: MutableList<ScanResult>) {
+                results.forEach {
+                    handleScanResult(
+                        result = it,
+                        savedMac = savedMac,
+                        discoveryMode = false,
+                        onFreshPacketPersisted = { persistedAt ->
+                            if (!freshDeferred.isCompleted) {
+                                freshDeferred.complete(persistedAt)
+                            }
+                        }
+                    )
+                }
+            }
+
+            override fun onScanFailed(errorCode: Int) {
+                BlePipelineLogger.warn("widget_quick_scan_failed code=$errorCode")
+                freshDeferred.cancel()
+            }
+        }
+
+        activeScanner = scanner
+        activeCallback = callback
+        _scanState.value = BleScanState.Scanning(remainingSeconds = burstSeconds)
+        BlePipelineLogger.info("widget_scan_start targetMac=$savedMac durationSec=$burstSeconds")
+
+        try {
+            scanner.startScan(filters, settings, callback)
+        } catch (e: Exception) {
+            val msg = e.message ?: "Unable to start BLE scan"
+            BlePipelineLogger.warn("widget_scan_start_failed reason=\"$msg\"")
+            _scanState.value = BleScanState.Error(msg)
+            repository.recordRefreshOutcome(RefreshOutcomeStatus.ERROR, msg)
+            WidgetUpdater.refreshAll(appContext)
+            return ScanBurstOutcome.Error(msg)
+        }
+
+        val receivedAt = try {
+            withTimeoutOrNull(burstSeconds * 1000L) {
+                freshDeferred.await()
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            stopScan(preserveFinalState = true)
+        }
+
+        val now = System.currentTimeMillis()
+        return if (receivedAt != null) {
+            val msg = "Fresh telemetry received from $savedMac"
+            _scanState.value = BleScanState.Completed(
+                freshDataReceived = true,
+                message = msg,
+                completedAtMillis = receivedAt
+            )
+            repository.recordRefreshOutcome(
+                status = RefreshOutcomeStatus.FRESH_DATA_RECEIVED,
+                message = msg,
+                timestampMillis = receivedAt
+            )
+            WidgetUpdater.refreshAll(appContext)
+            BlePipelineLogger.info("widget_scan_complete freshDataReceived=true targetMac=$savedMac repoUpdatedAt=$receivedAt")
+            ScanBurstOutcome.FreshDataReceived(receivedAt, savedMac)
+        } else {
+            val msg = "No valid 0x4351 packet received from $savedMac"
+            _scanState.value = BleScanState.Completed(
+                freshDataReceived = false,
+                message = msg,
+                completedAtMillis = now
+            )
+            repository.recordRefreshOutcome(
+                status = RefreshOutcomeStatus.NO_FRESH_DATA,
+                message = msg,
+                timestampMillis = now
+            )
+            WidgetUpdater.refreshAll(appContext)
+            BlePipelineLogger.info("widget_scan_complete freshDataReceived=false targetMac=$savedMac")
+            ScanBurstOutcome.NoAdvertisementFound(savedMac)
+        }
     }
 
     @SuppressLint("MissingPermission")
-    fun stopScan(preserveError: Boolean = false) {
+    fun stopScan(preserveFinalState: Boolean = false) {
         timeoutJob?.cancel()
         timeoutJob = null
         val cb = activeCallback
@@ -207,30 +448,40 @@ class NoiseBleScannerManager private constructor(context: Context) {
             try {
                 scanner.stopScan(cb)
             } catch (e: Exception) {
-                Log.w(TAG, "Error stopping BLE scan: ${e.message}")
+                BlePipelineLogger.warn("Error stopping BLE scan: ${e.message}")
             }
         }
-        if (!preserveError && _scanState.value is BleScanState.Scanning) {
+        if (!preserveFinalState && _scanState.value is BleScanState.Scanning) {
             _scanState.value = BleScanState.Idle
         }
     }
 
-    private fun buildScanFilters(savedMac: String): List<ScanFilter> {
+    /**
+     * Builds reliable hardware scan filters:
+     * - Telemetry mode: filters specifically by the configured earbuds MAC address to prevent
+     *   other nearby devices from polluting telemetry and avoid OEM BLE controller bugs where
+     *   masked setServiceData filters silently drop 0x4351 frames.
+     * - Discovery mode: filters on 0x4351 Service Data UUID (unmasked) and optionally the saved MAC
+     *   so nearby Noise Air Buds Pro 6 appear in the discovery list.
+     */
+    private fun buildScanFilters(savedMac: String, discoveryMode: Boolean): List<ScanFilter> {
         val serviceParcelUuid = ParcelUuid.fromString(NoiseBleDecoder.SERVICE_UUID_STRING)
         val filters = mutableListOf<ScanFilter>()
 
-        // Filter 1: Service Data UUID 0x4351 with 4-byte protocol header prefix 01 01 00 06
+        if (!discoveryMode && NoiseBleDecoder.isValidMacAddress(savedMac)) {
+            filters.add(
+                ScanFilter.Builder()
+                    .setDeviceAddress(savedMac)
+                    .build()
+            )
+            return filters
+        }
+
         filters.add(
             ScanFilter.Builder()
-                .setServiceData(
-                    serviceParcelUuid,
-                    NoiseBleDecoder.HEADER_PREFIX,
-                    NoiseBleDecoder.HEADER_MASK
-                )
+                .setServiceData(serviceParcelUuid, ByteArray(0))
                 .build()
         )
-
-        // Filter 2: Saved target MAC address (supports MAC matching even before header check)
         if (NoiseBleDecoder.isValidMacAddress(savedMac)) {
             filters.add(
                 ScanFilter.Builder()
@@ -238,12 +489,16 @@ class NoiseBleScannerManager private constructor(context: Context) {
                     .build()
             )
         }
-
         return filters
     }
 
     @SuppressLint("MissingPermission")
-    private fun handleScanResult(result: ScanResult, savedMac: String) {
+    private fun handleScanResult(
+        result: ScanResult,
+        savedMac: String,
+        discoveryMode: Boolean,
+        onFreshPacketPersisted: ((Long) -> Unit)?
+    ) {
         val scanRecord = result.scanRecord ?: return
         val rawBytes = scanRecord.bytes
         val serviceParcelUuid = ParcelUuid.fromString(NoiseBleDecoder.SERVICE_UUID_STRING)
@@ -258,55 +513,118 @@ class NoiseBleScannerManager private constructor(context: Context) {
             ?: NoiseBleDecoder.DEFAULT_DEVICE_NAME
 
         val mac = result.device?.address?.uppercase().orEmpty()
+        val matchesConfiguredMac =
+            NoiseBleDecoder.isValidMacAddress(savedMac) && mac.equals(savedMac, ignoreCase = true)
 
-        val decoded = when {
-            serviceData != null -> NoiseBleDecoder.decodeServiceData(
+        val now = System.currentTimeMillis()
+
+        val decodeResult = when {
+            serviceData != null -> NoiseBleDecoder.decodeServiceDataWithResult(
                 serviceData = serviceData,
                 rawAdvertisementBytes = rawBytes,
                 parsedDeviceName = advName
             )
-            rawBytes != null -> NoiseBleDecoder.decodeRawAdvertisement(rawBytes)
-            else -> null
+            rawBytes != null -> NoiseBleDecoder.decodeRawAdvertisementWithResult(rawBytes)
+            else -> NoiseBleDecoder.DecodeResult.Rejected(reason = "ScanRecord contained no bytes")
         }
 
-        val matchesSavedMac = savedMac.isNotBlank() && mac.equals(savedMac, ignoreCase = true)
-        if (decoded == null && !matchesSavedMac) return
-
-        val now = System.currentTimeMillis()
-        val discovered = DiscoveredNoiseDevice(
-            name = decoded?.parsedDeviceName?.takeIf { it.isNotBlank() } ?: advName,
-            macAddress = mac.ifBlank { savedMac },
-            rssi = result.rssi,
-            lastSeenMillis = now,
-            decodedPacket = decoded
-        )
-
-        val currentList = _discoveredDevices.value.toMutableList()
-        val existingIdx = currentList.indexOfFirst { it.macAddress.equals(discovered.macAddress, ignoreCase = true) }
-        if (existingIdx >= 0) {
-            currentList[existingIdx] = discovered
-        } else {
-            currentList.add(0, discovered)
+        val acceptedPacket = (decodeResult as? NoiseBleDecoder.DecodeResult.Accepted)?.packet
+        val servicePayloadHex = when (decodeResult) {
+            is NoiseBleDecoder.DecodeResult.Accepted -> decodeResult.packet.servicePayloadHex
+            is NoiseBleDecoder.DecodeResult.Rejected -> decodeResult.servicePayloadHex
+                .ifBlank { serviceData?.toHexString().orEmpty() }
         }
-        _discoveredDevices.value = currentList
 
-        if (decoded != null) {
-            scope.launch {
-                repository.saveDecodedPacket(
-                    packet = decoded,
-                    macAddress = discovered.macAddress,
-                    deviceName = discovered.name,
-                    rssi = result.rssi,
-                    timestampMillis = now
-                )
+        // Ignore unrelated BLE devices unless in discovery mode with a valid 0x4351 payload or matching MAC
+        if (!matchesConfiguredMac && acceptedPacket == null) return
+
+        // Update discovery candidate list (never writes to BatteryRepository by itself)
+        if (discoveryMode || matchesConfiguredMac) {
+            val discovered = DiscoveredNoiseDevice(
+                name = acceptedPacket?.parsedDeviceName?.takeIf { it.isNotBlank() } ?: advName,
+                macAddress = mac,
+                rssi = result.rssi,
+                lastSeenMillis = now,
+                decodedPacket = acceptedPacket
+            )
+            if (discovered.macAddress.isNotBlank()) {
+                val currentList = _discoveredDevices.value.toMutableList()
+                val existingIdx = currentList.indexOfFirst {
+                    it.macAddress.equals(discovered.macAddress, ignoreCase = true)
+                }
+                if (existingIdx >= 0) {
+                    currentList[existingIdx] = discovered
+                } else {
+                    currentList.add(0, discovered)
+                }
+                _discoveredDevices.value = currentList
+            }
+        }
+
+        if (acceptedPacket == null) {
+            val reason = (decodeResult as NoiseBleDecoder.DecodeResult.Rejected).reason
+            BlePipelineLogger.logAdvertisement(
+                macAddress = mac,
+                advertisementTimestampMs = now,
+                serviceUuid = NoiseBleDecoder.SERVICE_UUID_SHORT_HEX,
+                rawServiceDataHex = servicePayloadHex,
+                accepted = false,
+                reason = reason,
+                leftSummary = "--",
+                rightSummary = "--",
+                caseSummary = "--",
+                repositoryUpdatedAtMs = null
+            )
+            return
+        }
+
+        if (!matchesConfiguredMac) {
+            BlePipelineLogger.logAdvertisement(
+                macAddress = mac,
+                advertisementTimestampMs = now,
+                serviceUuid = NoiseBleDecoder.SERVICE_UUID_SHORT_HEX,
+                rawServiceDataHex = acceptedPacket.servicePayloadHex,
+                accepted = false,
+                reason = "Ignored valid 0x4351 packet from unconfigured MAC (configured=$savedMac)",
+                leftSummary = acceptedPacket.left?.toLogSummary() ?: "--",
+                rightSummary = acceptedPacket.right?.toLogSummary() ?: "--",
+                caseSummary = acceptedPacket.chargingCase?.toLogSummary() ?: "--",
+                repositoryUpdatedAtMs = null
+            )
+            return
+        }
+
+        scope.launch {
+            val saved = repository.saveDecodedPacket(
+                packet = acceptedPacket,
+                macAddress = mac,
+                deviceName = acceptedPacket.parsedDeviceName?.takeIf { it.isNotBlank() } ?: advName,
+                rssi = result.rssi,
+                timestampMillis = now
+            )
+
+            BlePipelineLogger.logAdvertisement(
+                macAddress = mac,
+                advertisementTimestampMs = now,
+                serviceUuid = NoiseBleDecoder.SERVICE_UUID_SHORT_HEX,
+                rawServiceDataHex = acceptedPacket.servicePayloadHex,
+                accepted = saved,
+                reason = if (saved) "Valid 0x4351 packet from configured MAC" else "Repository rejected packet",
+                leftSummary = acceptedPacket.left?.toLogSummary() ?: "--",
+                rightSummary = acceptedPacket.right?.toLogSummary() ?: "--",
+                caseSummary = acceptedPacket.chargingCase?.toLogSummary() ?: "--",
+                repositoryUpdatedAtMs = if (saved) now else null
+            )
+
+            if (saved) {
+                freshPacketReceivedInBurst.set(true)
                 WidgetUpdater.refreshAll(appContext)
+                onFreshPacketPersisted?.invoke(now)
             }
         }
     }
 
     companion object {
-        private const val TAG = "NoiseBleScannerManager"
-
         @Volatile
         private var instance: NoiseBleScannerManager? = null
 

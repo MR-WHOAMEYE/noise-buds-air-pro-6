@@ -10,6 +10,7 @@ import com.example.ble.NoiseBleDecoder
 import com.example.ble.NoiseBleScannerManager
 import com.example.data.BatteryRepository
 import com.example.data.PersistedBudsState
+import com.example.data.ReadingFreshness
 import com.example.widget.WidgetUpdater
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,14 +27,25 @@ data class NoiseBudsUiState(
     val discoveredDevices: List<DiscoveredNoiseDevice> = emptyList(),
     val hasBlePermissions: Boolean = false,
     val isBluetoothEnabled: Boolean = false,
-    val nowMillis: Long = System.currentTimeMillis(),
-    val diagnosticSamplePacket: NoiseBleDecoder.DecodedBatteryPacket? = null
+    val nowMillis: Long = System.currentTimeMillis()
 ) {
     val isScanning: Boolean
         get() = scanState is BleScanState.Scanning
 
+    val overallFreshness: ReadingFreshness
+        get() = persisted.overallFreshness(nowMillis = nowMillis, requireLiveSession = true)
+
+    val leftFreshness: ReadingFreshness
+        get() = persisted.leftFreshness(nowMillis = nowMillis, requireLiveSession = true)
+
+    val rightFreshness: ReadingFreshness
+        get() = persisted.rightFreshness(nowMillis = nowMillis, requireLiveSession = true)
+
+    val caseFreshness: ReadingFreshness
+        get() = persisted.caseFreshness(nowMillis = nowMillis, requireLiveSession = true)
+
     val isRecentlySynced: Boolean
-        get() = persisted.lastSyncedAt > 0L && (nowMillis - persisted.lastSyncedAt) < 5 * 60 * 1000L
+        get() = overallFreshness == ReadingFreshness.LIVE
 }
 
 class NoiseBudsViewModel(application: Application) : AndroidViewModel(application) {
@@ -45,16 +57,13 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
     private val _hasBlePermissions = MutableStateFlow(scannerManager.hasBleScanPermissions())
     private val _isBluetoothEnabled = MutableStateFlow(scannerManager.isBluetoothEnabled())
     private val _clockMillis = MutableStateFlow(System.currentTimeMillis())
-    private val _diagnosticSamplePacket =
-        MutableStateFlow<NoiseBleDecoder.DecodedBatteryPacket?>(null)
 
     private val systemStatusFlow = combine(
         _hasBlePermissions,
         _isBluetoothEnabled,
-        _clockMillis,
-        _diagnosticSamplePacket
-    ) { perms, btOn, now, sample ->
-        SystemFlags(perms, btOn, now, sample)
+        _clockMillis
+    ) { perms, btOn, now ->
+        SystemFlags(perms, btOn, now)
     }
 
     val uiState: StateFlow<NoiseBudsUiState> = combine(
@@ -69,8 +78,7 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
             discoveredDevices = discovered,
             hasBlePermissions = sys.hasPermissions,
             isBluetoothEnabled = sys.btEnabled,
-            nowMillis = sys.nowMillis,
-            diagnosticSamplePacket = sys.samplePacket
+            nowMillis = sys.nowMillis
         )
     }.stateIn(
         scope = viewModelScope,
@@ -82,7 +90,7 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
     )
 
     init {
-        // Tick clock every 30s so relative "Last updated X mins ago" labels remain live
+        // Tick clock every 30s so relative timestamps and Live->Stale transitions remain accurate
         viewModelScope.launch {
             while (isActive) {
                 delay(30_000L)
@@ -102,7 +110,12 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun startScanBurst(durationSeconds: Int? = null) {
         refreshSystemStatus()
-        scannerManager.startScanBurst(durationSeconds)
+        scannerManager.startScanBurst(durationSeconds = durationSeconds, discoveryMode = false)
+    }
+
+    fun startDiscoveryScan(durationSeconds: Int? = null) {
+        refreshSystemStatus()
+        scannerManager.startScanBurst(durationSeconds = durationSeconds, discoveryMode = true)
     }
 
     fun stopScan() {
@@ -115,6 +128,7 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
                 repository.setTargetMacAddress(selectedMac)
             }
             repository.setOnboardingCompleted(true)
+            WidgetUpdater.refreshAll(appContext)
         }
     }
 
@@ -123,6 +137,7 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
         if (!NoiseBleDecoder.isValidMacAddress(cleaned)) return false
         viewModelScope.launch {
             repository.setTargetMacAddress(cleaned)
+            WidgetUpdater.refreshAll(appContext)
         }
         return true
     }
@@ -164,21 +179,7 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
     fun clearCachedTelemetry() {
         viewModelScope.launch {
             repository.clearCachedTelemetry()
-            _diagnosticSamplePacket.value = null
             WidgetUpdater.refreshAll(appContext)
-        }
-    }
-
-    /**
-     * Runs the real NoiseBleDecoder against the reference 0x4351 advertising frame purely inside
-     * the BLE Inspector diagnostic panel without overwriting live cached device telemetry.
-     */
-    fun toggleDiagnosticSampleVerification() {
-        if (_diagnosticSamplePacket.value != null) {
-            _diagnosticSamplePacket.value = null
-        } else {
-            val rawBytes = NoiseBleDecoder.hexStringToByteArray(NoiseBleDecoder.SAMPLE_RAW_ADV_HEX)
-            _diagnosticSamplePacket.value = NoiseBleDecoder.decodeRawAdvertisement(rawBytes)
         }
     }
 
@@ -190,7 +191,6 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
     private data class SystemFlags(
         val hasPermissions: Boolean,
         val btEnabled: Boolean,
-        val nowMillis: Long,
-        val samplePacket: NoiseBleDecoder.DecodedBatteryPacket?
+        val nowMillis: Long
     )
 }

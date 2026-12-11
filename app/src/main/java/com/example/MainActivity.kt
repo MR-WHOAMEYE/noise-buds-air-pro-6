@@ -260,7 +260,7 @@ fun NoiseBudsApp(
             composable(NoiseRoutes.DISCOVERY) {
                 DeviceDiscoveryScreen(
                     uiState = uiState,
-                    onStartScan = { viewModel.startScanBurst() },
+                    onStartScan = { viewModel.startDiscoveryScan() },
                     onConnectDevice = { selectedMac ->
                         viewModel.completeOnboarding(selectedMac)
                         navController.navigate(NoiseRoutes.HOME) {
@@ -383,8 +383,7 @@ fun NoiseBudsApp(
                         } else {
                             viewModel.startScanBurst()
                         }
-                    },
-                    onToggleDiagnosticSample = { viewModel.toggleDiagnosticSampleVerification() }
+                    }
                 )
             }
         }

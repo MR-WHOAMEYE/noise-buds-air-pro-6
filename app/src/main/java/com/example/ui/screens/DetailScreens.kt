@@ -70,12 +70,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.BatteryHistoryPoint
+import com.example.data.ReadingFreshness
 import com.example.ui.NoiseBudsUiState
 import com.example.ui.components.MonochromeBatteryIcon
 import com.example.ui.components.MonochromeBatteryProgressBar
 import com.example.ui.components.NoiseHaptics
 import com.example.ui.components.ParallaxHardwareRender
-import com.example.ui.components.formatRelativeTimestamp
+import com.example.ui.components.formatFreshnessTimestamp
 import com.example.ui.theme.MonoSmallStyle
 import com.example.ui.theme.NoiseColors
 import java.text.SimpleDateFormat
@@ -101,6 +102,7 @@ fun EarbudDetailScreen(
     val percentage = if (isLeft) persisted.leftPercent else persisted.rightPercent
     val isCharging = if (isLeft) persisted.leftCharging else persisted.rightCharging
     val updatedAt = if (isLeft) persisted.leftUpdatedAt else persisted.rightUpdatedAt
+    val freshness = if (isLeft) uiState.leftFreshness else uiState.rightFreshness
 
     val channelTagHex = when {
         isLeft && !persisted.swapLeftRight -> "0x11"
@@ -231,7 +233,7 @@ fun EarbudDetailScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = percentage?.let { "$it%" } ?: "--%",
+                            text = percentage?.let { "$it%" } ?: "--",
                             style = MaterialTheme.typography.displayLarge.copy(fontSize = 48.sp, lineHeight = 52.sp),
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -271,7 +273,7 @@ fun EarbudDetailScreen(
                     Spacer(modifier = Modifier.height(12.dp))
 
                     Text(
-                        text = formatRelativeTimestamp(updatedAt, uiState.nowMillis),
+                        text = formatFreshnessTimestamp(updatedAt, uiState.nowMillis, freshness),
                         style = MonoSmallStyle,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -293,7 +295,10 @@ fun EarbudDetailScreen(
                         modifier = Modifier.padding(vertical = 10.dp),
                         color = NoiseColors.OutlineVariant
                     )
-                    TelemetryMetaRow(label = "Device Address", value = persisted.detectedMacAddress)
+                    TelemetryMetaRow(
+                        label = "Device Address",
+                        value = persisted.detectedMacAddress.ifBlank { persisted.targetMacAddress }
+                    )
                     HorizontalDivider(
                         modifier = Modifier.padding(vertical = 10.dp),
                         color = NoiseColors.OutlineVariant
@@ -407,16 +412,19 @@ fun ChargingCaseDetailScreen(
                     ) {
                         Column {
                             Text(
-                                text = persisted.casePercent?.let { "$it%" } ?: "--%",
+                                text = persisted.casePercent?.let { "$it%" } ?: "--",
                                 style = MaterialTheme.typography.displayLarge.copy(fontSize = 48.sp, lineHeight = 52.sp),
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = if (persisted.caseCharging) {
-                                    stringResource(R.string.charge_state_charging)
-                                } else {
-                                    stringResource(R.string.charge_state_last_detected)
+                                text = when {
+                                    persisted.casePercent == null -> stringResource(R.string.charge_state_unknown)
+                                    uiState.caseFreshness == ReadingFreshness.STALE -> {
+                                        if (persisted.caseCharging) "Stale · Charging" else "Stale · Last detected"
+                                    }
+                                    persisted.caseCharging -> stringResource(R.string.charge_state_charging)
+                                    else -> stringResource(R.string.charge_state_last_detected)
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -435,7 +443,7 @@ fun ChargingCaseDetailScreen(
                     Spacer(modifier = Modifier.height(12.dp))
 
                     Text(
-                        text = formatRelativeTimestamp(persisted.caseUpdatedAt, uiState.nowMillis),
+                        text = formatFreshnessTimestamp(persisted.caseUpdatedAt, uiState.nowMillis, uiState.caseFreshness),
                         style = MonoSmallStyle,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -563,8 +571,10 @@ fun DeviceHubScreen(
             DeviceActionCard(
                 icon = Icons.Rounded.Headphones,
                 title = "Left Earbud",
-                subtitle = persisted.leftPercent?.let { "$it% · ${if (persisted.leftCharging) "Charging" else "Not Charging"}" }
-                    ?: "Waiting for 0x11 reading",
+                subtitle = persisted.leftPercent?.let {
+                    val stalePrefix = if (uiState.leftFreshness == ReadingFreshness.STALE) "Stale · " else ""
+                    "$stalePrefix$it% · ${if (persisted.leftCharging) "Charging" else "Not Charging"}"
+                } ?: "Unavailable",
                 onClick = onOpenLeftBudDetail,
                 testTag = "device_tab_left_bud"
             )
@@ -573,8 +583,10 @@ fun DeviceHubScreen(
             DeviceActionCard(
                 icon = Icons.Rounded.Headphones,
                 title = "Right Earbud",
-                subtitle = persisted.rightPercent?.let { "$it% · ${if (persisted.rightCharging) "Charging" else "Not Charging"}" }
-                    ?: "Waiting for 0x12/0x13 reading",
+                subtitle = persisted.rightPercent?.let {
+                    val stalePrefix = if (uiState.rightFreshness == ReadingFreshness.STALE) "Stale · " else ""
+                    "$stalePrefix$it% · ${if (persisted.rightCharging) "Charging" else "Not Charging"}"
+                } ?: "Unavailable",
                 onClick = onOpenRightBudDetail,
                 testTag = "device_tab_right_bud"
             )
@@ -583,8 +595,10 @@ fun DeviceHubScreen(
             DeviceActionCard(
                 icon = Icons.Rounded.BatteryChargingFull,
                 title = "Charging Case",
-                subtitle = persisted.casePercent?.let { "$it% · Dual perspective & history" }
-                    ?: "Open case lid to capture 0x14",
+                subtitle = persisted.casePercent?.let {
+                    val stalePrefix = if (uiState.caseFreshness == ReadingFreshness.STALE) "Stale · " else ""
+                    "$stalePrefix$it% · Dual perspective & history"
+                } ?: "Unavailable",
                 onClick = onOpenCaseDetail,
                 testTag = "device_tab_case"
             )

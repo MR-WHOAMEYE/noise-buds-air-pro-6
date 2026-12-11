@@ -28,8 +28,11 @@
 
     <!-- Main Dashboard -->
     <string name="status_connected">Connected</string>
+    <string name="status_live">Live</string>
     <string name="status_scanning">Scanning</string>
     <string name="status_cached">Cached</string>
+    <string name="status_stale">Stale</string>
+    <string name="status_unavailable">Unavailable</string>
     <string name="status_bluetooth_off">Bluetooth Off</string>
     <string name="status_permission_needed">Permission Needed</string>
 
@@ -40,12 +43,12 @@
     <string name="charge_state_charging">Charging</string>
     <string name="charge_state_not_charging">Not Charging</string>
     <string name="charge_state_available">Battery Available</string>
-    <string name="charge_state_unknown">Waiting for signal</string>
+    <string name="charge_state_unknown">Unavailable</string>
     <string name="charge_state_last_detected">Last detected</string>
 
     <string name="action_scan_now">SCAN NOW</string>
     <string name="action_scanning">SCANNING…</string>
-    <string name="last_sync_never">No telemetry captured yet</string>
+    <string name="last_sync_never">Unavailable</string>
 
     <!-- Bottom Navigation -->
     <string name="nav_home">HOME</string>
@@ -73,8 +76,7 @@
     <string name="inspector_raw_adv_section">RAW ADVERTISEMENT DATA</string>
     <string name="inspector_copy_hex">COPY HEX</string>
     <string name="inspector_copied">Hex payload copied</string>
-    <string name="inspector_test_sample">VERIFY PROTOCOL DECODER</string>
-    <string name="inspector_no_packet">No 0x4351 packet captured yet. Tap Scan Now with the earbud case lid open.</string>
+    <string name="inspector_no_packet">No valid 0x4351 packet captured from the configured earbuds yet. Tap Scan Now with the earbud case lid open.</string>
 
     <!-- Settings -->
     <string name="settings_title">Settings</string>
