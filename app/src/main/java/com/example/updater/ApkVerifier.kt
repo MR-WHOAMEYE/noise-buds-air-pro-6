@@ -99,8 +99,12 @@ object ApkVerifier {
         val candidateSigners = extractSignerDigests(candidateInfo)
 
         if (!verifySigningCertificateMatch(installedSigners, candidateSigners)) {
+            val installedFp = installedSigners.activeSignersSha256.firstOrNull()?.take(17) ?: "none"
+            val candidateFp = candidateSigners.activeSignersSha256.firstOrNull()?.take(17) ?: "none"
             return ApkVerificationResult.Rejected(
-                "APK signing certificate SHA-256 does not match the installed app."
+                "APK signing certificate SHA-256 does not match the installed app " +
+                    "(installed $installedFp… vs update $candidateFp…). " +
+                    "If switching between debug/AI Studio/release keys, uninstall and reinstall once."
             )
         }
 
