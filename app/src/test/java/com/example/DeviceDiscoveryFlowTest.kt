@@ -7,6 +7,7 @@ import com.example.ble.DiscoveredNoiseDevice
 import com.example.ble.NoiseBleDecoder
 import com.example.ble.PlatformScanHandle
 import com.example.ble.ScanCaller
+import com.example.ble.ScanFailureCategory
 import com.example.data.BatteryRepository
 import com.example.data.PersistedBudsState
 import com.example.data.ReadingFreshness
@@ -135,6 +136,10 @@ class DeviceDiscoveryFlowTest {
 
         fun emitScanError(message: String) {
             _scanState.value = BleScanState.Error(message)
+        }
+
+        fun emitScanState(state: BleScanState) {
+            _scanState.value = state
         }
     }
 
@@ -688,5 +693,92 @@ class DeviceDiscoveryFlowTest {
         )
         assertEquals(DashboardTelemetryStatus.UNAVAILABLE, unavailableUi.dashboardStatus)
         assertEquals(ReadingFreshness.UNAVAILABLE, unavailableUi.overallFreshness)
+    }
+
+    @Test
+    fun startingAndRecoveringStates_disableRescanAndBlockRapidRescanSpam() {
+        val gateway = CoordinatorBackedDiscoveryGateway()
+        val repo = BatteryRepository(FakeTelemetryStore())
+        val controller = DeviceDiscoveryController(gateway, repo)
+
+        // Simulate scanner STARTING / recovering
+        gateway.emitScanState(
+            BleScanState.Starting(
+                mode = BleScanMode.DISCOVERY,
+                isRecovering = true,
+                attemptNumber = 2,
+                message = "Recovering BLE scanner registration…"
+            )
+        )
+
+        val startingUi = DiscoveryUiState.resolve(
+            hasBlePermissions = true,
+            isBluetoothEnabled = true,
+            permissionDeniedOnce = false,
+            scanState = gateway.scanState.value,
+            discoveredDevices = emptyList(),
+            selectedDiscoveryMac = null,
+            isConnecting = false,
+            connectErrorMessage = null
+        )
+        assertTrue(startingUi is DiscoveryUiState.Starting)
+        startingUi as DiscoveryUiState.Starting
+        assertTrue(startingUi.isRecovering)
+        assertEquals(2, startingUi.attemptNumber)
+        assertFalse(startingUi.canRescan)
+        assertFalse(startingUi.canSubmitConnect)
+
+        // Rapid Rescan calls while Starting MUST be ignored (zero extra starts)
+        val startsBefore = gateway.totalStarts.get()
+        controller.rescan(hasBlePermissions = true, isBluetoothEnabled = true)
+        controller.rescan(hasBlePermissions = true, isBluetoothEnabled = true)
+        assertEquals(startsBefore, gateway.totalStarts.get())
+
+        // Unsupported BLE error (code 4) disables Retry/Rescan
+        gateway.emitScanState(
+            BleScanState.Error(
+                message = "BLE scanning unsupported (code 4)",
+                errorCode = 4,
+                category = ScanFailureCategory.FEATURE_UNSUPPORTED,
+                title = "BLE scanning unsupported (code 4)",
+                canRetry = false
+            )
+        )
+        val unsupportedUi = DiscoveryUiState.resolve(
+            hasBlePermissions = true,
+            isBluetoothEnabled = true,
+            permissionDeniedOnce = false,
+            scanState = gateway.scanState.value,
+            discoveredDevices = emptyList(),
+            selectedDiscoveryMac = null,
+            isConnecting = false,
+            connectErrorMessage = null
+        ) as DiscoveryUiState.ScanError
+        assertEquals(ScanFailureCategory.FEATURE_UNSUPPORTED, unsupportedUi.category)
+        assertFalse(unsupportedUi.canRetry)
+        assertFalse(unsupportedUi.canRescan)
+
+        // Rate-limited (code 6) with active cooldown disables Rescan until cooldown expires
+        gateway.emitScanState(
+            BleScanState.Error(
+                message = "Rate limited (code 6)",
+                errorCode = 6,
+                category = ScanFailureCategory.SCANNING_TOO_FREQUENTLY,
+                title = "Scanning temporarily throttled (code 6)",
+                canRetry = true,
+                cooldownRemainingMs = 8_000L
+            )
+        )
+        val rateLimitedUi = DiscoveryUiState.resolve(
+            hasBlePermissions = true,
+            isBluetoothEnabled = true,
+            permissionDeniedOnce = false,
+            scanState = gateway.scanState.value,
+            discoveredDevices = emptyList(),
+            selectedDiscoveryMac = null,
+            isConnecting = false,
+            connectErrorMessage = null
+        ) as DiscoveryUiState.ScanError
+        assertFalse(rateLimitedUi.canRescan)
     }
 }

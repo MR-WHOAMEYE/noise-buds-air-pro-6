@@ -4,6 +4,7 @@ import com.example.ble.BleScanMode
 import com.example.ble.BleScanState
 import com.example.ble.DiscoveredNoiseDevice
 import com.example.ble.NoiseBleDecoder
+import com.example.ble.ScanFailureCategory
 import com.example.data.BatteryRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -27,15 +28,30 @@ interface DiscoveryScannerGateway {
 
 /**
  * Explicit UI state machine for the Bluetooth Device Discovery screen.
- * Separates Searching, DevicesFound, BluetoothDisabled, PermissionDenied, and ScanError so
- * Bluetooth-enabled status is never confused with an actual detected device.
+ * Separates Starting/Recovering, Searching, DevicesFound, BluetoothDisabled, PermissionDenied,
+ * and structured ScanError so Bluetooth-enabled status or startup transitions are never confused
+ * with an actual detected device or an active scan.
  */
 sealed interface DiscoveryUiState {
     data class PermissionDenied(val deniedOnce: Boolean) : DiscoveryUiState
 
     data object BluetoothDisabled : DiscoveryUiState
 
-    data class ScanError(val message: String) : DiscoveryUiState
+    data class Starting(
+        val isRecovering: Boolean,
+        val attemptNumber: Int,
+        val statusMessage: String
+    ) : DiscoveryUiState
+
+    data class ScanError(
+        val message: String,
+        val title: String = "Unable to scan right now",
+        val category: ScanFailureCategory = ScanFailureCategory.GENERIC,
+        val errorCode: Int? = null,
+        val diagnosticHint: String = "",
+        val canRetry: Boolean = true,
+        val cooldownRemainingMs: Long = 0L
+    ) : DiscoveryUiState
 
     data class Searching(
         val isScanning: Boolean,
@@ -49,12 +65,26 @@ sealed interface DiscoveryUiState {
         val isScanning: Boolean,
         val isConnecting: Boolean,
         val canConnect: Boolean,
+        override val isScannerBusy: Boolean = false,
         val scanErrorBanner: String? = null,
         val connectErrorMessage: String? = null
     ) : DiscoveryUiState
 
     val canSubmitConnect: Boolean
         get() = this is DevicesFound && canConnect
+
+    val isScannerBusy: Boolean
+        get() = this is Starting
+
+    val canRescan: Boolean
+        get() = when (this) {
+            is PermissionDenied -> false
+            BluetoothDisabled -> false
+            is Starting -> false
+            is ScanError -> canRetry && cooldownRemainingMs == 0L
+            is Searching -> true
+            is DevicesFound -> !isConnecting && !isScannerBusy
+        }
 
     companion object {
         fun resolve(
@@ -76,7 +106,9 @@ sealed interface DiscoveryUiState {
 
             val isDiscoveryScanning = scanState is BleScanState.Scanning &&
                 scanState.mode == BleScanMode.DISCOVERY
-            val errorText = (scanState as? BleScanState.Error)?.message
+            val isTransitioning = scanState is BleScanState.Starting ||
+                scanState is BleScanState.Stopping
+            val scanError = scanState as? BleScanState.Error
 
             if (discoveredDevices.isNotEmpty()) {
                 val normalizedSelected = selectedDiscoveryMac?.trim()?.uppercase()
@@ -90,13 +122,38 @@ sealed interface DiscoveryUiState {
                     isScanning = isDiscoveryScanning,
                     isConnecting = isConnecting,
                     canConnect = validatedSelected != null && !isConnecting,
-                    scanErrorBanner = errorText,
+                    isScannerBusy = isTransitioning,
+                    scanErrorBanner = scanError?.message,
                     connectErrorMessage = connectErrorMessage
                 )
             }
 
-            if (errorText != null) {
-                return ScanError(message = errorText)
+            if (scanState is BleScanState.Starting) {
+                return Starting(
+                    isRecovering = scanState.isRecovering,
+                    attemptNumber = scanState.attemptNumber,
+                    statusMessage = scanState.message
+                )
+            }
+
+            if (scanState is BleScanState.Stopping) {
+                return Starting(
+                    isRecovering = false,
+                    attemptNumber = 0,
+                    statusMessage = "Stopping previous scanner…"
+                )
+            }
+
+            if (scanError != null) {
+                return ScanError(
+                    message = scanError.message,
+                    title = scanError.title,
+                    category = scanError.category,
+                    errorCode = scanError.errorCode,
+                    diagnosticHint = scanError.diagnosticHint,
+                    canRetry = scanError.canRetry,
+                    cooldownRemainingMs = scanError.cooldownRemainingMs
+                )
             }
 
             val remaining = (scanState as? BleScanState.Scanning)
@@ -173,8 +230,16 @@ class DeviceDiscoveryController(
 
     /**
      * Explicitly clears current results and restarts a single serialized discovery session.
+     * Prevents rapid Rescan spam while the scanner is already starting, stopping, or recovering.
      */
     fun rescan(hasBlePermissions: Boolean, isBluetoothEnabled: Boolean) {
+        val currentState = scanner.scanState.value
+        if (currentState is BleScanState.Starting || currentState is BleScanState.Stopping) {
+            return
+        }
+        if (currentState is BleScanState.Error && !currentState.canRetry) {
+            return
+        }
         _selectedDiscoveryMac.value = null
         _connectError.value = null
         if (hasBlePermissions && isBluetoothEnabled) {

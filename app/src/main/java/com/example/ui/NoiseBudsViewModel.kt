@@ -8,6 +8,7 @@ import com.example.ble.BleDiagnosticsSnapshot
 import com.example.ble.BleDiagnosticsTracker
 import com.example.ble.BlePipelineLogger
 import com.example.ble.BleScanState
+import com.example.ble.BleScannerDiagnosticsSnapshot
 import com.example.ble.ClassicRfcommBatteryClient
 import com.example.ble.DiscoveredNoiseDevice
 import com.example.ble.NoiseBleDecoder
@@ -47,6 +48,7 @@ data class NoiseBudsUiState(
     val connectErrorMessage: String? = null,
     val isDiscoverySkipped: Boolean = false,
     val diagnostics: BleDiagnosticsSnapshot = BleDiagnosticsSnapshot(),
+    val scannerDiagnostics: BleScannerDiagnosticsSnapshot = BleScannerDiagnosticsSnapshot(),
     val rfcommDiagnostics: RfcommDiagnosticsSnapshot = RfcommDiagnosticsSnapshot(),
     val hasBlePermissions: Boolean = false,
     val isBluetoothEnabled: Boolean = false,
@@ -54,6 +56,9 @@ data class NoiseBudsUiState(
 ) {
     val isScanning: Boolean
         get() = scanState is BleScanState.Scanning
+
+    val isScannerBusy: Boolean
+        get() = scanState is BleScanState.Starting || scanState is BleScanState.Stopping
 
     val hasConfiguredDevice: Boolean
         get() = !isDiscoverySkipped && persisted.hasConfiguredDevice
@@ -83,7 +88,7 @@ data class NoiseBudsUiState(
         get() = resolveDashboardStatus(
             hasBlePermissions = hasBlePermissions,
             isBluetoothEnabled = isBluetoothEnabled,
-            isScanning = isScanning,
+            isScanning = isScanning || scanState is BleScanState.Starting,
             overallFreshness = overallFreshness
         )
 
@@ -172,9 +177,10 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
         _hasBlePermissions,
         _isBluetoothEnabled,
         _clockMillis,
-        rfcommClient.diagnostics
-    ) { perms, btOn, now, rfcommDiag ->
-        SystemFlags(perms, btOn, now, rfcommDiag)
+        rfcommClient.diagnostics,
+        scannerManager.scannerDiagnostics
+    ) { perms, btOn, now, rfcommDiag, scannerDiag ->
+        SystemFlags(perms, btOn, now, rfcommDiag, scannerDiag)
     }
 
     private val discoverySelectionFlow = combine(
@@ -231,6 +237,7 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
             connectErrorMessage = discoverySnap.connectError,
             isDiscoverySkipped = discoverySnap.isDiscoverySkipped,
             diagnostics = diag,
+            scannerDiagnostics = sys.scannerDiagnostics,
             rfcommDiagnostics = sys.rfcommDiagnostics,
             hasBlePermissions = sys.hasPermissions,
             isBluetoothEnabled = sys.btEnabled,
@@ -248,6 +255,13 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
     init {
         // Rate-limited optional Classic RFCOMM telemetry query on launch (strictly isolated from BLE)
         rfcommClient.triggerQueryAsync(reason = "App launch", isManual = false)
+
+        // React immediately to system Bluetooth ON/OFF transitions reported by NoiseBleScannerManager
+        viewModelScope.launch {
+            scannerManager.bluetoothEnabledFlow.collect { enabled ->
+                _isBluetoothEnabled.value = enabled
+            }
+        }
 
         // Tick clock every 30s so relative timestamps and Live->Stale transitions remain accurate
         viewModelScope.launch {
@@ -441,6 +455,7 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
             lastReportedUiSyncTs = 0L
             repository.clearCachedTelemetry()
             diagnosticsTracker.clear()
+            scannerManager.clearScannerDiagnostics()
             WidgetUpdater.refreshAll(appContext)
         }
     }
@@ -455,7 +470,8 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
         val hasPermissions: Boolean,
         val btEnabled: Boolean,
         val nowMillis: Long,
-        val rfcommDiagnostics: RfcommDiagnosticsSnapshot
+        val rfcommDiagnostics: RfcommDiagnosticsSnapshot,
+        val scannerDiagnostics: BleScannerDiagnosticsSnapshot
     )
 
     private data class DiscoverySelectionSnapshot(

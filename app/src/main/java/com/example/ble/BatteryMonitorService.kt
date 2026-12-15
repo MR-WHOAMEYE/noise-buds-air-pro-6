@@ -174,6 +174,9 @@ class BatteryMonitorService : Service() {
 
     override fun onDestroy() {
         periodicScanJob?.cancel()
+        if (::scannerManager.isInitialized) {
+            scannerManager.stopScan(callerFilter = ScanCaller.FOREGROUND_SERVICE)
+        }
         runCatching {
             ClassicRfcommBatteryClient.getInstance(applicationContext).cancelActiveQuery()
         }

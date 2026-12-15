@@ -29,7 +29,14 @@ class BluetoothConnectionReceiver : BroadcastReceiver() {
 
         if (action == BluetoothAdapter.ACTION_STATE_CHANGED) {
             val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+                NoiseBleScannerManager.getInstance(context.applicationContext)
+                    .onBluetoothStateChanged(enabled = false)
+                return
+            }
             if (state != BluetoothAdapter.STATE_ON) return
+            NoiseBleScannerManager.getInstance(context.applicationContext)
+                .onBluetoothStateChanged(enabled = true)
         }
 
         val pendingResult = goAsync()
@@ -40,6 +47,12 @@ class BluetoothConnectionReceiver : BroadcastReceiver() {
                 val repo = BatteryRepository.getInstance(appContext)
                 val prefs = repo.getCurrentState()
                 if (!prefs.autoScanEnabled) return@launch
+                if (action == BluetoothAdapter.ACTION_STATE_CHANGED &&
+                    (!prefs.onboardingCompleted || !prefs.hasConfiguredDevice)
+                ) {
+                    // Never race with Find Your Device discovery while onboarding is incomplete
+                    return@launch
+                }
 
                 val scanner = NoiseBleScannerManager.getInstance(appContext)
                 if (!scanner.hasBleScanPermissions() || !scanner.isBluetoothEnabled()) return@launch

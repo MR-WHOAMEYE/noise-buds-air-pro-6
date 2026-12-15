@@ -253,6 +253,7 @@ fun BleInspectorScreen(
 
             InspectorPipelineDiagnosticsSection(
                 diagnostics = uiState.diagnostics,
+                scannerDiagnostics = uiState.scannerDiagnostics,
                 configuredMac = persisted.targetMacAddress,
                 detectedMac = persisted.detectedMacAddress,
                 hasMacMismatch = persisted.hasMacMismatch,

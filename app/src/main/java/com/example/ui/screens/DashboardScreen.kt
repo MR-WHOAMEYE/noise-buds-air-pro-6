@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.bluetooth.BluetoothAdapter
 import android.content.Intent
+import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
@@ -203,8 +204,16 @@ fun DashboardScreen(
                             if (!uiState.hasBlePermissions) {
                                 onRequestPermissionsClick()
                             } else {
-                                runCatching {
+                                try {
                                     context.startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                                } catch (_: SecurityException) {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                                    }
+                                } catch (_: Exception) {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                                    }
                                 }
                             }
                         }
@@ -377,6 +386,8 @@ fun DashboardScreen(
 
             // Prominent dark-gray SCAN NOW button
             val scanButtonLabel = when (val state = uiState.scanState) {
+                is BleScanState.Starting -> if (state.isRecovering) "RECOVERING SCANNER…" else "STARTING SCANNER…"
+                is BleScanState.Stopping -> "STOPPING SCANNER…"
                 is BleScanState.Scanning -> "SCANNING (${state.remainingSeconds}S)…"
                 else -> stringResource(R.string.action_scan_now)
             }
@@ -384,7 +395,8 @@ fun DashboardScreen(
             NoisePrimaryButton(
                 text = scanButtonLabel,
                 onClick = onScanNowClick,
-                isLoading = uiState.isScanning,
+                enabled = !uiState.isScannerBusy,
+                isLoading = uiState.isScanning || uiState.isScannerBusy,
                 testTagName = "scan_now_button"
             )
 

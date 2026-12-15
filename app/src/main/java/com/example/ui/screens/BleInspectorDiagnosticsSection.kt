@@ -42,6 +42,8 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.ble.BleDiagnosticsSnapshot
+import com.example.ble.BleScannerDiagnosticsSnapshot
+import com.example.ble.ScannerLifecycleState
 import com.example.ble.StageStatus
 import com.example.ui.components.NoiseHaptics
 import com.example.ui.theme.MonoSmallStyle
@@ -53,6 +55,7 @@ import java.util.Locale
 @Composable
 internal fun InspectorPipelineDiagnosticsSection(
     diagnostics: BleDiagnosticsSnapshot,
+    scannerDiagnostics: BleScannerDiagnosticsSnapshot = BleScannerDiagnosticsSnapshot(),
     configuredMac: String,
     detectedMac: String,
     hasMacMismatch: Boolean,
@@ -188,6 +191,10 @@ internal fun InspectorPipelineDiagnosticsSection(
         }
         Spacer(modifier = Modifier.height(14.dp))
     }
+
+    InspectorScannerLifecycleCard(scannerDiagnostics = scannerDiagnostics)
+
+    Spacer(modifier = Modifier.height(14.dp))
 
     // 10-Stage Live Pipeline Breakdown
     Surface(
@@ -331,6 +338,223 @@ internal fun InspectorPipelineDiagnosticsSection(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun InspectorScannerLifecycleCard(
+    scannerDiagnostics: BleScannerDiagnosticsSnapshot
+) {
+    val view = LocalView.current
+    var traceExpanded by rememberSaveable { mutableStateOf(false) }
+    val traceChevronRotation by animateFloatAsState(
+        targetValue = if (traceExpanded) 180f else 0f,
+        label = "scanner_trace_chevron"
+    )
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("inspector_scanner_lifecycle_card"),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "BLE SCANNER LIFECYCLE",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                ScannerStateBadge(state = scannerDiagnostics.lifecycleState)
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            ScannerDiagRow(
+                label = "Active Session",
+                value = if (scannerDiagnostics.activeSessionId > 0L) {
+                    "#${scannerDiagnostics.activeSessionId} · ${scannerDiagnostics.activeCaller?.label ?: "--"} (${scannerDiagnostics.activeMode?.name ?: "--"})"
+                } else {
+                    "None"
+                }
+            )
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 7.dp),
+                color = NoiseColors.OutlineVariant
+            )
+            ScannerDiagRow(
+                label = "Callback",
+                value = scannerDiagnostics.activeCallbackId.ifBlank { "--" }
+            )
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 7.dp),
+                color = NoiseColors.OutlineVariant
+            )
+            ScannerDiagRow(
+                label = "Last Registration",
+                value = "${scannerDiagnostics.lastRegistrationResult} (attempt #${scannerDiagnostics.lastAttemptNumber})"
+            )
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 7.dp),
+                color = NoiseColors.OutlineVariant
+            )
+            ScannerDiagRow(
+                label = "Last Error Code",
+                value = scannerDiagnostics.lastErrorCode?.let { code ->
+                    val cat = scannerDiagnostics.lastFailureCategory?.displayLabel ?: "Error"
+                    "$code · $cat"
+                } ?: (scannerDiagnostics.lastFailureCategory?.displayLabel ?: "None")
+            )
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 7.dp),
+                color = NoiseColors.OutlineVariant
+            )
+            ScannerDiagRow(
+                label = "Cleanup / Recovery",
+                value = "${scannerDiagnostics.lastCleanupResult} · Recovery=${scannerDiagnostics.lastRecoveryResult}"
+            )
+
+            if (scannerDiagnostics.lastDiagnosticExplanation.isNotBlank()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(NoiseColors.SurfaceContainerLow)
+                        .border(1.dp, NoiseColors.OutlineVariant, RoundedCornerShape(10.dp))
+                        .padding(10.dp)
+                        .testTag("inspector_scanner_diagnosis_box")
+                ) {
+                    Text(
+                        text = scannerDiagnostics.lastDiagnosticExplanation,
+                        style = MonoSmallStyle,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
+            if (scannerDiagnostics.recentTransitions.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = NoiseColors.OutlineVariant)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .clickable {
+                            NoiseHaptics.tap(view)
+                            traceExpanded = !traceExpanded
+                        }
+                        .padding(top = 8.dp)
+                        .testTag("scanner_trace_accordion_header"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "SCANNER TRANSITION TRACE (${scannerDiagnostics.recentTransitions.size})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.ExpandMore,
+                        contentDescription = if (traceExpanded) "Collapse scanner trace" else "Expand scanner trace",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .rotate(traceChevronRotation)
+                    )
+                }
+
+                AnimatedVisibility(
+                    visible = traceExpanded,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        scannerDiagnostics.recentTransitions.take(10).forEachIndexed { idx, ev ->
+                            if (idx > 0) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(vertical = 6.dp),
+                                    color = NoiseColors.OutlineVariant
+                                )
+                            } else {
+                                Spacer(modifier = Modifier.height(6.dp))
+                            }
+                            val errPart = ev.errorCode?.let { " err=$it" } ?: ""
+                            Text(
+                                text = "${formatDiagnosticTime(ev.timestampMillis)} · #${ev.sessionId} ${ev.caller.label}/${ev.mode.name} → ${ev.lifecycleState.name}",
+                                style = MonoSmallStyle,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "att=${ev.attemptNumber} reg=${ev.registrationResult}$errPart clean=${ev.cleanupResult} rec=${ev.recoveryResult} bt=${ev.bluetoothEnabled} perm=${ev.permissionsGranted} scan=${ev.scannerAvailable}",
+                                style = MonoSmallStyle,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (ev.detail.isNotBlank()) {
+                                Text(
+                                    text = ev.detail,
+                                    style = MonoSmallStyle,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScannerDiagRow(
+    label: String,
+    value: String
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = value,
+            style = MonoSmallStyle,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+    }
+}
+
+@Composable
+private fun ScannerStateBadge(state: ScannerLifecycleState) {
+    val borderColor = when (state) {
+        ScannerLifecycleState.SCANNING -> MaterialTheme.colorScheme.onSurface
+        ScannerLifecycleState.FAILED -> MaterialTheme.colorScheme.onSurfaceVariant
+        else -> NoiseColors.OutlineVariant
+    }
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(NoiseColors.SurfaceContainerLow)
+            .border(1.dp, borderColor, RoundedCornerShape(6.dp))
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = state.name,
+            style = MonoSmallStyle,
+            color = MaterialTheme.colorScheme.onSurface
+        )
     }
 }
 

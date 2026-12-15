@@ -536,13 +536,25 @@ fun DeviceDiscoveryScreen(
     val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    // Enter fresh discovery when mounted, pause on ON_STOP, resume on ON_START, and ALWAYS stop on exit
+    var hasCompletedInitialConditionSync by remember { mutableStateOf(false) }
+
+    // Enter discovery ONCE on mount; pause on ON_STOP, sync on subsequent ON_START, and always stop on dispose
     DisposableEffect(lifecycleOwner) {
+        var sawLifecyclePauseOrStart = false
         onEnterDiscovery()
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> onSyncDiscoveryConditions()
-                Lifecycle.Event.ON_STOP -> onExitDiscovery()
+                Lifecycle.Event.ON_START -> {
+                    if (sawLifecyclePauseOrStart) {
+                        onSyncDiscoveryConditions()
+                    } else {
+                        sawLifecyclePauseOrStart = true
+                    }
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    sawLifecyclePauseOrStart = true
+                    onExitDiscovery()
+                }
                 else -> Unit
             }
         }
@@ -553,9 +565,13 @@ fun DeviceDiscoveryScreen(
         }
     }
 
-    // React dynamically when runtime permissions or Bluetooth state change while on this screen
+    // React dynamically ONLY when runtime permissions or Bluetooth state change after initial mount
     LaunchedEffect(uiState.hasBlePermissions, uiState.isBluetoothEnabled) {
-        onSyncDiscoveryConditions()
+        if (hasCompletedInitialConditionSync) {
+            onSyncDiscoveryConditions()
+        } else {
+            hasCompletedInitialConditionSync = true
+        }
     }
 
     val discoveryState = remember(
@@ -581,6 +597,7 @@ fun DeviceDiscoveryScreen(
     }
 
     val showRadarPulse = when (discoveryState) {
+        is DiscoveryUiState.Starting -> true
         is DiscoveryUiState.Searching -> discoveryState.isScanning
         is DiscoveryUiState.DevicesFound -> discoveryState.isScanning
         else -> false
@@ -589,7 +606,13 @@ fun DeviceDiscoveryScreen(
     val pillLabel = when (discoveryState) {
         is DiscoveryUiState.PermissionDenied -> stringResource(R.string.status_permission_needed)
         DiscoveryUiState.BluetoothDisabled -> stringResource(R.string.status_bluetooth_off)
-        is DiscoveryUiState.ScanError -> "Scan Error"
+        is DiscoveryUiState.Starting -> if (discoveryState.isRecovering) "Recovering" else "Starting"
+        is DiscoveryUiState.ScanError -> when (discoveryState.errorCode) {
+            2 -> "Code 2 Error"
+            6 -> "Throttled"
+            4 -> "Unsupported"
+            else -> "Scan Error"
+        }
         is DiscoveryUiState.Searching -> if (discoveryState.isScanning) {
             stringResource(R.string.discovery_status_scanning)
         } else {
@@ -732,20 +755,59 @@ fun DeviceDiscoveryScreen(
                         description = stringResource(R.string.discovery_bt_off_desc),
                         actionLabel = stringResource(R.string.discovery_bt_off_cta),
                         onActionClick = {
-                            runCatching {
+                            try {
                                 context.startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                            } catch (_: SecurityException) {
+                                runCatching {
+                                    context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                                }
+                            } catch (_: Exception) {
+                                runCatching {
+                                    context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                                }
                             }
                         },
                         testTagName = "discovery_bluetooth_off_card"
                     )
                 }
 
+                is DiscoveryUiState.Starting -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
+                            .testTag("discovery_starting_status"),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 1.8.dp,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = discoveryState.statusMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+
                 is DiscoveryUiState.ScanError -> {
                     DiscoveryUnavailableCard(
                         icon = Icons.Rounded.ErrorOutline,
-                        title = stringResource(R.string.discovery_scan_error_title),
+                        title = discoveryState.title.ifBlank {
+                            stringResource(R.string.discovery_scan_error_title)
+                        },
                         description = discoveryState.message,
-                        actionLabel = stringResource(R.string.discovery_rescan),
+                        actionLabel = if (discoveryState.canRetry) {
+                            stringResource(R.string.discovery_rescan)
+                        } else {
+                            null
+                        },
+                        actionEnabled = discoveryState.canRetry && discoveryState.cooldownRemainingMs == 0L,
                         onActionClick = onRescan,
                         testTagName = "discovery_scan_error_card"
                     )
@@ -845,7 +907,16 @@ fun DeviceDiscoveryScreen(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            val canRescan = uiState.hasBlePermissions && uiState.isBluetoothEnabled && !isConnecting
+            val canRescan = uiState.hasBlePermissions &&
+                uiState.isBluetoothEnabled &&
+                discoveryState.canRescan
+            val rescanButtonLabel = when {
+                discoveryState is DiscoveryUiState.Starting && discoveryState.isRecovering ->
+                    "Recovering Scanner…"
+                discoveryState is DiscoveryUiState.Starting ->
+                    "Starting Scanner…"
+                else -> stringResource(R.string.discovery_rescan)
+            }
             TextButton(
                 onClick = {
                     NoiseHaptics.tap(view)
@@ -869,7 +940,7 @@ fun DeviceDiscoveryScreen(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = stringResource(R.string.discovery_rescan),
+                    text = rescanButtonLabel,
                     style = MaterialTheme.typography.labelMedium,
                     color = if (canRescan) {
                         MaterialTheme.colorScheme.onSurfaceVariant
@@ -908,7 +979,8 @@ private fun DiscoveryUnavailableCard(
     icon: ImageVector,
     title: String,
     description: String,
-    actionLabel: String,
+    actionLabel: String?,
+    actionEnabled: Boolean = true,
     onActionClick: () -> Unit,
     testTagName: String
 ) {
@@ -947,26 +1019,34 @@ private fun DiscoveryUnavailableCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
             )
-            Spacer(modifier = Modifier.height(14.dp))
-            Box(
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(NoiseColors.SurfaceContainerHigh)
-                    .border(1.dp, NoiseColors.Outline, RoundedCornerShape(10.dp))
-                    .clickable {
-                        NoiseHaptics.confirm(view)
-                        onActionClick()
-                    }
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
-                    .testTag("${testTagName}_action"),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = actionLabel,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+            if (!actionLabel.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(14.dp))
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (actionEnabled) NoiseColors.SurfaceContainerHigh else NoiseColors.SurfaceContainerLow
+                        )
+                        .border(1.dp, NoiseColors.Outline, RoundedCornerShape(10.dp))
+                        .clickable(enabled = actionEnabled) {
+                            NoiseHaptics.confirm(view)
+                            onActionClick()
+                        }
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                        .testTag("${testTagName}_action"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = actionLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (actionEnabled) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                        }
+                    )
+                }
             }
         }
     }
