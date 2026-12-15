@@ -185,7 +185,7 @@ fun BleInspectorScreen(
                     )
                     InspectorMetaRow(
                         label = stringResource(R.string.inspector_service_uuid_label),
-                        value = NoiseBleDecoder.SERVICE_UUID_SHORT_HEX
+                        value = "${NoiseBleDecoder.SERVICE_UUID_SHORT_HEX} (${NoiseBleDecoder.SERVICE_UUID_STRING.take(8)}...)"
                     )
                     HorizontalDivider(
                         modifier = Modifier.padding(vertical = 10.dp),
@@ -216,9 +216,9 @@ fun BleInspectorScreen(
                         color = NoiseColors.OutlineVariant
                     )
                     InspectorMetaRow(
-                        label = "Header Variant",
+                        label = "Header Validation",
                         value = activePacket?.let {
-                            "Flag 0x%02X".format(it.headerFlagByte)
+                            "Valid · Flag 0x%02X".format(it.headerFlagByte)
                         } ?: "--"
                     )
                     HorizontalDivider(
@@ -232,6 +232,14 @@ fun BleInspectorScreen(
                     )
                 }
             }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            InspectorUnifiedResultCard(uiState = uiState)
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            InspectorHfpDiagnosticsCard(hfpSnapshot = uiState.hfpSnapshot)
 
             Spacer(modifier = Modifier.height(14.dp))
 
@@ -276,17 +284,16 @@ fun BleInspectorScreen(
                                 )
                             }
                             val pctDisplay = when (entry.status) {
-                                NoiseBleDecoder.DecodeStatus.VALID_READING -> {
-                                    val chargeLabel = when (entry.chargingState) {
-                                        NoiseBleDecoder.ChargingState.CHARGING -> "Charging"
-                                        NoiseBleDecoder.ChargingState.NOT_CHARGING -> "Not Charging"
-                                        NoiseBleDecoder.ChargingState.UNKNOWN -> "Charging state unknown"
-                                    }
-                                    "${entry.percentage}% · $chargeLabel"
-                                }
+                                NoiseBleDecoder.DecodeStatus.VALID_READING ->
+                                    "${entry.percentage}% · Not Charging · ${entry.presence.displayLabel}"
+                                NoiseBleDecoder.DecodeStatus.CHARGING_STATUS_ONLY ->
+                                    "--% · Charging (Status Only) · ${entry.presence.displayLabel}"
+                                NoiseBleDecoder.DecodeStatus.ABSENT_COMPONENT ->
+                                    "Absent · Not Charging"
                                 NoiseBleDecoder.DecodeStatus.UNKNOWN_VALUE ->
                                     "UNKNOWN_VALUE (0x%02X)".format(entry.rawValue)
-                                NoiseBleDecoder.DecodeStatus.ABSENT -> "ABSENT"
+                                NoiseBleDecoder.DecodeStatus.ABSENT ->
+                                    "TAG OMITTED"
                             }
 
                             Column(modifier = Modifier.fillMaxWidth()) {

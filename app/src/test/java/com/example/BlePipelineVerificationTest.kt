@@ -9,6 +9,7 @@ import com.example.ble.NoiseBleDecoder.DecodeStatus
 import com.example.ble.PipelineStage
 import com.example.ble.StageStatus
 import com.example.data.BatteryRepository
+import com.example.data.ComponentPresence
 import com.example.data.PersistedBudsState
 import com.example.data.ReadingFreshness
 import com.example.data.RefreshOutcomeStatus
@@ -33,14 +34,13 @@ import org.junit.Test
 /**
  * End-to-end JVM pipeline verification covering:
  * - Zero mock percentages in default production state.
- * - Protocol-specific earbud & case battery decoding and charging-state isolation.
- * - First packet, subsequent updates, partial packets, unknown left byte, invalid case byte.
+ * - Verified BLE decoding (direct numeric, charging status only, absent sentinel, unknown bytes).
+ * - Preserving previous valid percentage & independent percentage/charging timestamps.
  * - Cold-restart cached STALE distinction and partial refresh after cold restart.
  * - Atomic DataStore + live-session marker commit (no transient STALE flicker on emission).
  * - ViewModel evaluation-clock synchronization (no negative-age false STALE in Stage 10).
  * - 3-minute freshness expiration.
  * - Unknown TLV diagnostic tracking without corrupting cached readings or timestamps.
- * - Non-inference of charging-case charging state across percentage increases/decreases/steady values.
  */
 class BlePipelineVerificationTest {
 
@@ -93,7 +93,7 @@ class BlePipelineVerificationTest {
         val repo = BatteryRepository(store)
         val t0 = 1_700_000_000_000L
 
-        // 1. First valid packet in fresh session: supplied capture 11 FD 13 64 14 5B
+        // 1. First valid packet in fresh session: 11 FD (charging status only, no prior pct), 13 64 (100%), 14 5B (91%)
         val firstPacket = NoiseBleDecoder.decodeServiceData(
             NoiseBleDecoder.hexStringToByteArray(NoiseBleDecoderTest.CAPTURED_CHARGING_SERVICE_HEX)
         )!!
@@ -108,25 +108,27 @@ class BlePipelineVerificationTest {
         )
 
         val state1 = repo.getCurrentState()
-        assertEquals(100, state1.leftPercent)
+        assertNull(state1.leftPercent)
         assertEquals(ChargingState.CHARGING, state1.leftChargingState)
+        assertEquals(ComponentPresence.PRESENT, state1.leftPresence)
         assertEquals(100, state1.rightPercent)
         assertEquals(ChargingState.NOT_CHARGING, state1.rightChargingState)
         assertEquals(91, state1.casePercent)
-        assertEquals(ChargingState.UNKNOWN, state1.caseChargingState)
+        assertEquals(ChargingState.NOT_CHARGING, state1.caseChargingState)
 
         assertEquals(ReadingFreshness.LIVE, state1.overallFreshness(t0, requireLiveSession = true))
-        assertEquals(ReadingFreshness.LIVE, state1.leftFreshness(t0, requireLiveSession = true))
+        assertEquals(ReadingFreshness.UNAVAILABLE, state1.leftFreshness(t0, requireLiveSession = true))
+        assertEquals(ReadingFreshness.LIVE, state1.leftChargingFreshness(t0, requireLiveSession = true))
         assertEquals(ReadingFreshness.LIVE, state1.rightFreshness(t0, requireLiveSession = true))
         assertEquals(ReadingFreshness.LIVE, state1.caseFreshness(t0, requireLiveSession = true))
 
-        // Notification & widget reflect earbud charging only (never case)
-        assertEquals("L: 100%+ | R: 100% | Case: 91%", state1.formatNotificationSummary())
-        assertEquals("100%+", BudsBatteryWidget.formatPercent(state1.leftPercent, state1.leftChargingState))
-        assertEquals("100%", BudsBatteryWidget.formatPercent(state1.rightPercent, state1.rightChargingState))
-        assertEquals("91%", BudsBatteryWidget.formatPercent(state1.casePercent, state1.caseChargingState))
+        // Notification & widget format charging-without-percentage cleanly (never 0% or 100%)
+        assertEquals("L: --%+ | R: 100% | Case: 91%", state1.formatNotificationSummary())
+        assertEquals("--%+", BudsBatteryWidget.formatPercent(state1.leftPercent, state1.leftChargingState, state1.leftPresence))
+        assertEquals("100%", BudsBatteryWidget.formatPercent(state1.rightPercent, state1.rightChargingState, state1.rightPresence))
+        assertEquals("91%", BudsBatteryWidget.formatPercent(state1.casePercent, state1.caseChargingState, state1.casePresence))
 
-        // 2. Subsequent packet in same session: Left stops charging (0x64=100%), Right starts charging (0x72=96%), Case=0x58 (88%)
+        // 2. Subsequent packet: Left stops charging (0x64=100%), Right starts charging (0x72 -> preserves 100%!), Case=0x58 (88%)
         val t1 = t0 + 30_000L
         val secondPacket = NoiseBleDecoder.decodeServiceData(
             NoiseBleDecoder.hexStringToByteArray("01 01 00 06 02 00 03 DF FF 11 64 13 72 14 58")
@@ -144,11 +146,13 @@ class BlePipelineVerificationTest {
         val state2 = repo.getCurrentState()
         assertEquals(100, state2.leftPercent)
         assertEquals(ChargingState.NOT_CHARGING, state2.leftChargingState)
-        assertEquals(96, state2.rightPercent)
+        assertEquals(100, state2.rightPercent)
         assertEquals(ChargingState.CHARGING, state2.rightChargingState)
+        assertEquals(t0, state2.rightUpdatedAt) // preserved original percentage timestamp
+        assertEquals(t1, state2.rightChargingUpdatedAt) // updated charging timestamp independently
         assertEquals(88, state2.casePercent)
-        assertEquals(ChargingState.UNKNOWN, state2.caseChargingState)
-        assertEquals("L: 100% | R: 96%+ | Case: 88%", state2.formatNotificationSummary())
+        assertEquals(ChargingState.NOT_CHARGING, state2.caseChargingState)
+        assertEquals("L: 100% | R: 100%+ | Case: 88%", state2.formatNotificationSummary())
         assertEquals(ReadingFreshness.LIVE, state2.overallFreshness(t1 + 1_000L, requireLiveSession = true))
     }
 
@@ -158,37 +162,36 @@ class BlePipelineVerificationTest {
         val repo = BatteryRepository(store)
         val t0 = 1_700_000_000_000L
 
-        // Initial valid packet: Left=100% CHARGING, Right=100% NOT_CHARGING, Case=91% UNKNOWN
-        val initial = NoiseBleDecoder.decodeServiceData(
-            NoiseBleDecoder.hexStringToByteArray(NoiseBleDecoderTest.CAPTURED_CHARGING_SERVICE_HEX)
+        // Initial valid packet: Left=51% (0x33), Right=86% (0x56), Case=43% (0x2B)
+        val initial = NoiseBleDecoder.decodeRawAdvertisement(
+            NoiseBleDecoder.hexStringToByteArray(NoiseBleDecoderTest.CAPTURED_RAW_ADV_HEX)
         )!!
         assertTrue(repo.saveDecodedPacket(initial, NoiseBleDecoder.DEFAULT_MAC_ADDRESS, null, -58, t0))
 
-        // 4 minutes later, Left sends unknown 0x77 while Right=0x74 (98% charging) and Case=0x5A (90%)
+        // 4 minutes later, Left sends unknown 0x88 while Right=0x60 (96%) and Case=0x5A (90%)
         val t1 = t0 + 4 * 60 * 1000L
         val partialUnknownLeft = NoiseBleDecoder.decodeServiceData(
-            NoiseBleDecoder.hexStringToByteArray("01 01 00 06 02 00 03 DF FF 11 77 13 74 14 5A")
+            NoiseBleDecoder.hexStringToByteArray("01 01 00 06 02 00 03 DF FF 11 88 13 60 14 5A")
         )!!
-        assertNull(partialUnknownLeft.left)
         assertEquals(DecodeStatus.UNKNOWN_VALUE, partialUnknownLeft.leftStatus)
 
         assertTrue(repo.saveDecodedPacket(partialUnknownLeft, NoiseBleDecoder.DEFAULT_MAC_ADDRESS, null, -56, t1))
         val state = repo.getCurrentState()
 
-        // Left preserves old valid 100%, CHARGING, and old timestamp t0 -> STALE after 4 mins
-        assertEquals(100, state.leftPercent)
-        assertEquals(ChargingState.CHARGING, state.leftChargingState)
+        // Left preserves old valid 51%, NOT_CHARGING, and old timestamp t0 -> STALE after 4 mins
+        assertEquals(51, state.leftPercent)
+        assertEquals(ChargingState.NOT_CHARGING, state.leftChargingState)
         assertEquals(t0, state.leftUpdatedAt)
         assertEquals(ReadingFreshness.STALE, state.leftFreshness(t1 + 1_000L, requireLiveSession = true))
 
         // Right, Case, and overall packet update to t1 -> LIVE
-        assertEquals(98, state.rightPercent)
-        assertEquals(ChargingState.CHARGING, state.rightChargingState)
+        assertEquals(96, state.rightPercent)
+        assertEquals(ChargingState.NOT_CHARGING, state.rightChargingState)
         assertEquals(t1, state.rightUpdatedAt)
         assertEquals(ReadingFreshness.LIVE, state.rightFreshness(t1 + 1_000L, requireLiveSession = true))
 
         assertEquals(90, state.casePercent)
-        assertEquals(ChargingState.UNKNOWN, state.caseChargingState)
+        assertEquals(ChargingState.NOT_CHARGING, state.caseChargingState)
         assertEquals(t1, state.caseUpdatedAt)
         assertEquals(ReadingFreshness.LIVE, state.caseFreshness(t1 + 1_000L, requireLiveSession = true))
 
@@ -197,7 +200,7 @@ class BlePipelineVerificationTest {
     }
 
     @Test
-    fun invalidCaseByte_preservesPreviousCaseValueAndTimestampWhileUpdatingEarbuds() = runBlocking {
+    fun unknownCaseByte_preservesPreviousCaseValueAndTimestampWhileUpdatingEarbuds() = runBlocking {
         val store = InMemoryTelemetryStore()
         val repo = BatteryRepository(store)
         val t0 = 1_700_000_000_000L
@@ -207,15 +210,14 @@ class BlePipelineVerificationTest {
         )!!
         assertTrue(repo.saveDecodedPacket(initial, NoiseBleDecoder.DEFAULT_MAC_ADDRESS, null, -60, t0))
 
-        // 5 minutes later, Case sends 0x70 (earbud charging range, invalid for case) while buds update
+        // 5 minutes later, Case sends unknown 0xFE while earbuds update
         val t1 = t0 + 5 * 60 * 1000L
-        val invalidCasePacket = NoiseBleDecoder.decodeServiceData(
-            NoiseBleDecoder.hexStringToByteArray("00 01 00 06 02 00 03 DF FF 11 31 13 54 14 70")
+        val unknownCasePacket = NoiseBleDecoder.decodeServiceData(
+            NoiseBleDecoder.hexStringToByteArray("00 01 00 06 02 00 03 DF FF 11 31 13 54 14 FE")
         )!!
-        assertNull(invalidCasePacket.chargingCase)
-        assertEquals(DecodeStatus.UNKNOWN_VALUE, invalidCasePacket.caseStatus)
+        assertEquals(DecodeStatus.UNKNOWN_VALUE, unknownCasePacket.caseStatus)
 
-        assertTrue(repo.saveDecodedPacket(invalidCasePacket, NoiseBleDecoder.DEFAULT_MAC_ADDRESS, null, -55, t1))
+        assertTrue(repo.saveDecodedPacket(unknownCasePacket, NoiseBleDecoder.DEFAULT_MAC_ADDRESS, null, -55, t1))
         val state = repo.getCurrentState()
 
         assertEquals(49, state.leftPercent)
@@ -227,7 +229,7 @@ class BlePipelineVerificationTest {
 
         // Case keeps 91% and old timestamp t0 -> STALE while buds and overall are LIVE
         assertEquals(91, state.casePercent)
-        assertEquals(ChargingState.UNKNOWN, state.caseChargingState)
+        assertEquals(ChargingState.NOT_CHARGING, state.caseChargingState)
         assertEquals(t0, state.caseUpdatedAt)
         assertEquals(ReadingFreshness.LIVE, state.leftFreshness(t1 + 5_000L, requireLiveSession = true))
         assertEquals(ReadingFreshness.LIVE, state.rightFreshness(t1 + 5_000L, requireLiveSession = true))
@@ -241,17 +243,17 @@ class BlePipelineVerificationTest {
         val repo1 = BatteryRepository(store)
         val t0 = 1_700_000_000_000L
 
-        val initial = NoiseBleDecoder.decodeServiceData(
-            NoiseBleDecoder.hexStringToByteArray(NoiseBleDecoderTest.CAPTURED_CHARGING_SERVICE_HEX)
+        val initial = NoiseBleDecoder.decodeRawAdvertisement(
+            NoiseBleDecoder.hexStringToByteArray(NoiseBleDecoderTest.CAPTURED_RAW_ADV_HEX)
         )!!
         assertTrue(repo1.saveDecodedPacket(initial, NoiseBleDecoder.DEFAULT_MAC_ADDRESS, null, -58, t0))
 
         // Simulate cold app restart (new BatteryRepository instance sharing persisted DataStore)
         val restartedRepo = BatteryRepository(store)
         val cachedState = restartedRepo.getCurrentState()
-        assertEquals(100, cachedState.leftPercent)
-        assertEquals(100, cachedState.rightPercent)
-        assertEquals(91, cachedState.casePercent)
+        assertEquals(51, cachedState.leftPercent)
+        assertEquals(86, cachedState.rightPercent)
+        assertEquals(43, cachedState.casePercent)
         assertEquals(0L, cachedState.liveSessionSyncedAt)
 
         // Immediately after cold restart, even within 3 minutes, cached readings are STALE for live dashboard
@@ -260,17 +262,17 @@ class BlePipelineVerificationTest {
         assertEquals(ReadingFreshness.STALE, cachedState.rightFreshness(t0 + 10_000L, requireLiveSession = true))
         assertEquals(ReadingFreshness.STALE, cachedState.caseFreshness(t0 + 10_000L, requireLiveSession = true))
 
-        // Partial live packet arrives after cold restart: only Left (0x11=0x60=96%) is valid; Right=0xFF, Case absent
+        // Partial live packet arrives after cold restart: Left=0x60 (96%), Right=0x88 (unknown), Case omitted
         val t1 = t0 + 15_000L
         val partialLive = NoiseBleDecoder.decodeServiceData(
-            NoiseBleDecoder.hexStringToByteArray("01 01 00 06 02 00 03 DF FF 11 60 13 FF")
+            NoiseBleDecoder.hexStringToByteArray("01 01 00 06 02 00 03 DF FF 11 60 13 88")
         )!!
         assertTrue(restartedRepo.saveDecodedPacket(partialLive, NoiseBleDecoder.DEFAULT_MAC_ADDRESS, null, -57, t1))
 
         val afterPartial = restartedRepo.getCurrentState()
         assertEquals(96, afterPartial.leftPercent)
-        assertEquals(100, afterPartial.rightPercent) // cached
-        assertEquals(91, afterPartial.casePercent)   // cached
+        assertEquals(86, afterPartial.rightPercent) // cached
+        assertEquals(43, afterPartial.casePercent)  // cached
 
         // Overall and Left are LIVE, while unrefreshed cached Right & Case remain STALE!
         assertEquals(ReadingFreshness.LIVE, afterPartial.overallFreshness(t1 + 1_000L, requireLiveSession = true))
@@ -281,7 +283,6 @@ class BlePipelineVerificationTest {
 
     @Test
     fun repositoryCommitIsAtomic_zeroIntermediateStaleEmissionsDuringDataStoreWrite() = runBlocking {
-        // Delayed DataStore store simulates real async persistence
         val store = InMemoryTelemetryStore(writeDelayMs = 20L)
         val repo = BatteryRepository(store)
         val t0 = 1_700_000_000_000L
@@ -301,7 +302,6 @@ class BlePipelineVerificationTest {
         delay(20L)
         collectorJob.cancel()
 
-        // No emitted state may ever have lastSyncedAt == t0 while liveSessionSyncedAt == 0L (which would flicker STALE)
         assertFalse(
             "Observed contradictory transient STALE emission where lastSyncedAt updated before liveSessionSyncedAt",
             emittedStates.any { it.lastSyncedAt == t0 && it.liveSessionSyncedAt != t0 }
@@ -324,7 +324,6 @@ class BlePipelineVerificationTest {
         assertTrue(repo.saveDecodedPacket(packet, NoiseBleDecoder.DEFAULT_MAC_ADDRESS, null, -54, t0))
         val liveState = repo.getCurrentState()
 
-        // Simulate periodic ViewModel _clockMillis lagging 20 seconds behind live BLE commit t0
         val laggedClock = t0 - 20_000L
         val wallNow = t0 + 12L
         val evaluationNow = NoiseBudsUiState.resolveEvaluationTimeMillis(
@@ -340,7 +339,7 @@ class BlePipelineVerificationTest {
         )
         assertEquals(ReadingFreshness.LIVE, stage10Freshness)
         assertTrue(stage10Detail.contains("Overall=LIVE"))
-        assertTrue(stage10Detail.contains("L=100%+(LIVE)"))
+        assertTrue(stage10Detail.contains("L=--%+(UNAVAILABLE)"))
         assertTrue(stage10Detail.contains("R=100%(LIVE)"))
         assertTrue(stage10Detail.contains("Case=91%(LIVE)"))
 
@@ -348,11 +347,11 @@ class BlePipelineVerificationTest {
         assertEquals(ReadingFreshness.LIVE, uiLive.overallFreshness)
         assertTrue(uiLive.isRecentlySynced)
 
-        // Freshness expires strictly after 3-minute FRESHNESS_WINDOW_MS
         val expiredNow = t0 + BatteryRepository.FRESHNESS_WINDOW_MS + 1_000L
         val uiExpired = NoiseBudsUiState(persisted = liveState, nowMillis = expiredNow)
         assertEquals(ReadingFreshness.STALE, uiExpired.overallFreshness)
-        assertEquals(ReadingFreshness.STALE, uiExpired.leftFreshness)
+        assertEquals(ReadingFreshness.UNAVAILABLE, uiExpired.leftFreshness)
+        assertEquals(ReadingFreshness.STALE, uiExpired.leftChargingFreshness)
         assertEquals(ReadingFreshness.STALE, uiExpired.rightFreshness)
         assertEquals(ReadingFreshness.STALE, uiExpired.caseFreshness)
         assertFalse(uiExpired.isRecentlySynced)
@@ -364,42 +363,41 @@ class BlePipelineVerificationTest {
         val repo = BatteryRepository(store)
         val t0 = 1_700_000_000_000L
 
-        // Initial: raw Left=100% CHARGING, raw Right=50% NOT_CHARGING
+        // Initial: raw Left=90% (0x5A) NOT_CHARGING, raw Right=50% (0x32) NOT_CHARGING
         val initial = NoiseBleDecoder.decodeServiceData(
-            NoiseBleDecoder.hexStringToByteArray("01 01 00 06 02 00 03 DF FF 11 FD 13 32 14 5B")
+            NoiseBleDecoder.hexStringToByteArray("01 01 00 06 02 00 03 DF FF 11 5A 13 32 14 5B")
         )!!
         assertTrue(repo.saveDecodedPacket(initial, NoiseBleDecoder.DEFAULT_MAC_ADDRESS, null, -58, t0))
         repo.setSwapLeftRight(true)
 
-        // 4 minutes later: only raw Left updates to 95% CHARGING (0x71)
+        // 4 minutes later: only raw Left updates to 0x62 (98%, NOT_CHARGING)
         val t1 = t0 + 4 * 60 * 1000L
         val partial = NoiseBleDecoder.decodeServiceData(
-            NoiseBleDecoder.hexStringToByteArray("01 01 00 06 02 00 03 DF FF 11 71")
+            NoiseBleDecoder.hexStringToByteArray("01 01 00 06 02 00 03 DF FF 11 62")
         )!!
         assertTrue(repo.saveDecodedPacket(partial, NoiseBleDecoder.DEFAULT_MAC_ADDRESS, null, -58, t1))
 
         val state = repo.getCurrentState()
-        // Raw values remain unswapped
-        assertEquals(95, state.rawLeftPercent)
+        assertEquals(98, state.rawLeftPercent)
         assertEquals(50, state.rawRightPercent)
-        // Swapped presentation: effective Right gets fresh raw Left (95%, CHARGING, LIVE); effective Left gets old raw Right (50%, NOT_CHARGING, STALE)
+
         assertEquals(50, state.leftPercent)
         assertEquals(ChargingState.NOT_CHARGING, state.leftChargingState)
         assertEquals(ReadingFreshness.STALE, state.leftFreshness(t1 + 1_000L, requireLiveSession = true))
 
-        assertEquals(95, state.rightPercent)
-        assertEquals(ChargingState.CHARGING, state.rightChargingState)
+        assertEquals(98, state.rightPercent)
+        assertEquals(ChargingState.NOT_CHARGING, state.rightChargingState)
         assertEquals(ReadingFreshness.LIVE, state.rightFreshness(t1 + 1_000L, requireLiveSession = true))
     }
 
     @Test
-    fun chargingCasePercentageChanges_neverInferChargingStateAcrossIncreaseDecreaseOrSteady() = runBlocking {
+    fun chargingCaseDirectNumericReadsNotChargingAndNeverInfersChargingFromPercentageDelta() = runBlocking {
         val store = InMemoryTelemetryStore()
         val repo = BatteryRepository(store)
         val t0 = 1_700_000_000_000L
 
-        // Sequence: Case 50% (0x32) -> 75% (0x4B, increase!) -> 60% (0x3C, decrease) -> 60% (0x3C, steady)
-        val caseBytes = listOf(0x32 to 50, 0x4B to 75, 0x3C to 60, 0x3C to 60)
+        // Sequence: Case 50% (0x32) -> 75% (0x4B, increase!) -> 60% (0x3C, decrease)
+        val caseBytes = listOf(0x32 to 50, 0x4B to 75, 0x3C to 60)
         caseBytes.forEachIndexed { idx, (rawCase, expectedPct) ->
             val hex = "01 01 00 06 02 00 03 DF FF 11 64 13 64 14 %02X".format(rawCase)
             val packet = NoiseBleDecoder.decodeServiceData(NoiseBleDecoder.hexStringToByteArray(hex))!!
@@ -414,12 +412,12 @@ class BlePipelineVerificationTest {
             )
             val state = repo.getCurrentState()
             assertEquals(expectedPct, state.casePercent)
-            assertEquals(ChargingState.UNKNOWN, state.caseChargingState)
+            assertEquals(ChargingState.NOT_CHARGING, state.caseChargingState)
             assertFalse(state.caseCharging)
-            assertEquals("$expectedPct%", BudsBatteryWidget.formatPercent(state.casePercent, state.caseChargingState))
+            assertEquals("$expectedPct%", BudsBatteryWidget.formatPercent(state.casePercent, state.caseChargingState, state.casePresence))
             assertEquals("L: 100% | R: 100% | Case: $expectedPct%", state.formatNotificationSummary())
             assertEquals(
-                "Charging state unknown",
+                "Not Charging",
                 formatComponentStatusLabel(
                     percentage = state.casePercent,
                     chargingState = state.caseChargingState,
@@ -427,7 +425,8 @@ class BlePipelineVerificationTest {
                     chargingText = "Charging",
                     notChargingText = "Not Charging",
                     chargingUnknownText = "Charging state unknown",
-                    unavailableText = "Unavailable"
+                    unavailableText = "Unavailable",
+                    presence = state.casePresence
                 )
             )
         }
@@ -438,10 +437,10 @@ class BlePipelineVerificationTest {
         val tracker = BleDiagnosticsTracker()
         val t0 = 1_700_000_000_000L
 
-        // 1. Partially valid packet with unknown left byte (0x77) and invalid case byte (0xFD)
+        // 1. Partially valid packet with unknown left byte (0x88) and unknown case byte (0xFE)
         tracker.beginScanSession("Dashboard (TELEMETRY)", "Service UUID 0x4351", t0)
         val partialPayload = NoiseBleDecoder.hexStringToByteArray(
-            "01 01 00 06 02 00 03 DF FF 11 77 13 64 14 FD"
+            "01 01 00 06 02 00 03 DF FF 11 88 13 64 14 FE"
         )
         val partialDecode = NoiseBleDecoder.decodeServiceDataWithResult(
             serviceData = partialPayload,
@@ -464,18 +463,18 @@ class BlePipelineVerificationTest {
             timestampMillis = t0 + 100L
         )
         tracker.recordRepositoryPersistence(true, "Saved R=100% (NOT_CHARGING)", t0 + 150L)
-        tracker.recordUiStateUpdated("L=--(UNAVAILABLE), R=100%(LIVE), Case=--(UNAVAILABLE) · Overall=LIVE", t0 + 200L)
+        tracker.recordUiStateUpdated("L=--%(UNAVAILABLE), R=100%(LIVE), Case=--%(UNAVAILABLE) · Overall=LIVE", t0 + 200L)
 
         val snap1 = tracker.snapshot.value
         assertEquals(10, snap1.stages.size)
         assertTrue(snap1.stages.all { it.status == StageStatus.PASSED })
         assertEquals(2, snap1.unknownReadings.size)
-        assertTrue(snap1.unknownReadings.any { it.tagHex == "0x11" && it.valueHex == "0x77" && it.status == DecodeStatus.UNKNOWN_VALUE && it.packetTimestampMillis == t0 + 100L })
-        assertTrue(snap1.unknownReadings.any { it.tagHex == "0x14" && it.valueHex == "0xFD" && it.status == DecodeStatus.UNKNOWN_VALUE && it.packetTimestampMillis == t0 + 100L })
+        assertTrue(snap1.unknownReadings.any { it.tagHex == "0x11" && it.valueHex == "0x88" && it.status == DecodeStatus.UNKNOWN_VALUE && it.packetTimestampMillis == t0 + 100L })
+        assertTrue(snap1.unknownReadings.any { it.tagHex == "0x14" && it.valueHex == "0xFE" && it.status == DecodeStatus.UNKNOWN_VALUE && it.packetTimestampMillis == t0 + 100L })
 
         // 2. All-unknown rejected packet still captures raw unknown bytes in diagnostics
         val allUnknownPayload = NoiseBleDecoder.hexStringToByteArray(
-            "01 01 00 06 02 00 03 DF FF 11 FF 13 7F 14 FF"
+            "01 01 00 06 02 00 03 DF FF 11 88 13 9A 14 FE"
         )
         val allUnknownDecode = NoiseBleDecoder.decodeServiceDataWithResult(allUnknownPayload) as NoiseBleDecoder.DecodeResult.Rejected
         tracker.recordAdvertisementStages(
@@ -490,7 +489,7 @@ class BlePipelineVerificationTest {
         )
         val snap2 = tracker.snapshot.value
         assertEquals(StageStatus.FAILED, snap2.stages.first { it.stage == PipelineStage.TLV_DECODING }.status)
-        assertTrue(snap2.unknownReadings.any { it.tagHex == "0x13" && it.valueHex == "0x7F" && it.packetTimestampMillis == t0 + 500L })
+        assertTrue(snap2.unknownReadings.any { it.tagHex == "0x13" && it.valueHex == "0x9A" && it.packetTimestampMillis == t0 + 500L })
     }
 
     @Test
@@ -504,11 +503,9 @@ class BlePipelineVerificationTest {
             parsedDeviceName = NoiseBleDecoder.DEFAULT_DEVICE_NAME
         )!!
 
-        // Unrelated MAC + wrong name -> rejected
         assertFalse(repo.saveDecodedPacket(packet, "AA:BB:CC:DD:EE:FF", "Other Earbuds", -52, t0))
         assertNull(repo.getCurrentState().leftPercent)
 
-        // Rotating MAC + exact Noise Air Buds Pro 6 name -> accepted
         val rotatingMac = "4A:19:7C:88:11:02"
         assertTrue(repo.saveDecodedPacket(packet, rotatingMac, NoiseBleDecoder.DEFAULT_DEVICE_NAME, -54, t0))
         val state = repo.getCurrentState()
@@ -553,7 +550,6 @@ class BlePipelineVerificationTest {
         assertFalse(uiNoPacket.isScanning)
         assertEquals(ReadingFreshness.UNAVAILABLE, uiNoPacket.overallFreshness)
 
-        // Save valid packet then switch MAC -> clears old device telemetry
         val packet = NoiseBleDecoder.decodeRawAdvertisement(
             NoiseBleDecoder.hexStringToByteArray(NoiseBleDecoderTest.CAPTURED_RAW_ADV_HEX)
         )!!

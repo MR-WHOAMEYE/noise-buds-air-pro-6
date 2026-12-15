@@ -84,6 +84,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.ble.NoiseBleDecoder
 import com.example.data.BatteryHistoryPoint
+import com.example.data.ComponentPresence
 import com.example.data.ReadingFreshness
 import com.example.ui.NoiseBudsUiState
 import com.example.ui.components.MonochromeBatteryIcon
@@ -91,7 +92,7 @@ import com.example.ui.components.MonochromeBatteryProgressBar
 import com.example.ui.components.NoiseHaptics
 import com.example.ui.components.ParallaxHardwareRender
 import com.example.ui.components.formatComponentStatusLabel
-import com.example.ui.components.formatFreshnessTimestamp
+import com.example.ui.components.formatComponentTimestamp
 import com.example.ui.theme.MonoSmallStyle
 import com.example.ui.theme.NoiseColors
 import java.text.SimpleDateFormat
@@ -264,7 +265,7 @@ fun EarbudDetailScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = display.percentage?.let { "$it%" } ?: "--",
+                                    text = display.percentage?.let { "$it%" } ?: "--%",
                                     style = MaterialTheme.typography.displayLarge.copy(fontSize = 48.sp, lineHeight = 52.sp),
                                     color = MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.testTag("earbud_detail_percentage")
@@ -295,7 +296,8 @@ fun EarbudDetailScreen(
                                         chargingText = stringResource(R.string.charge_state_charging),
                                         notChargingText = stringResource(R.string.charge_state_not_charging),
                                         chargingUnknownText = stringResource(R.string.charge_state_charging_unknown),
-                                        unavailableText = stringResource(R.string.charge_state_unknown)
+                                        unavailableText = stringResource(R.string.charge_state_unknown),
+                                        presence = display.presence
                                     ),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -309,7 +311,15 @@ fun EarbudDetailScreen(
                             Spacer(modifier = Modifier.height(12.dp))
 
                             Text(
-                                text = formatFreshnessTimestamp(display.updatedAtMillis, uiState.nowMillis, display.freshness),
+                                text = formatComponentTimestamp(
+                                    percentageUpdatedAt = display.updatedAtMillis,
+                                    chargingUpdatedAt = display.chargingUpdatedAtMillis,
+                                    nowMillis = uiState.nowMillis,
+                                    percentageFreshness = display.freshness,
+                                    chargingFreshness = display.chargingFreshness,
+                                    chargingState = display.chargingState,
+                                    presence = display.presence
+                                ),
                                 style = MonoSmallStyle,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -327,6 +337,22 @@ fun EarbudDetailScreen(
                     ) {
                         Column(modifier = Modifier.padding(16.dp)) {
                             TelemetryMetaRow(label = "TLV Channel", value = display.tlvChannelLabel)
+                            HorizontalDivider(
+                                modifier = Modifier.padding(vertical = 10.dp),
+                                color = NoiseColors.OutlineVariant
+                            )
+                            TelemetryMetaRow(
+                                label = "Telemetry Source",
+                                value = display.percentageSource.displayLabel
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.padding(vertical = 10.dp),
+                                color = NoiseColors.OutlineVariant
+                            )
+                            TelemetryMetaRow(
+                                label = "Presence",
+                                value = display.presence.displayLabel
+                            )
                             HorizontalDivider(
                                 modifier = Modifier.padding(vertical = 10.dp),
                                 color = NoiseColors.OutlineVariant
@@ -450,7 +476,7 @@ fun ChargingCaseDetailScreen(
                     ) {
                         Column {
                             Text(
-                                text = persisted.casePercent?.let { "$it%" } ?: "--",
+                                text = persisted.casePercent?.let { "$it%" } ?: "--%",
                                 style = MaterialTheme.typography.displayLarge.copy(fontSize = 48.sp, lineHeight = 52.sp),
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -463,7 +489,8 @@ fun ChargingCaseDetailScreen(
                                     chargingText = stringResource(R.string.charge_state_charging),
                                     notChargingText = stringResource(R.string.charge_state_not_charging),
                                     chargingUnknownText = stringResource(R.string.charge_state_charging_unknown),
-                                    unavailableText = stringResource(R.string.charge_state_unknown)
+                                    unavailableText = stringResource(R.string.charge_state_unknown),
+                                    presence = persisted.casePresence
                                 ),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -482,7 +509,15 @@ fun ChargingCaseDetailScreen(
                     Spacer(modifier = Modifier.height(12.dp))
 
                     Text(
-                        text = formatFreshnessTimestamp(persisted.caseUpdatedAt, uiState.nowMillis, uiState.caseFreshness),
+                        text = formatComponentTimestamp(
+                            percentageUpdatedAt = persisted.caseUpdatedAt,
+                            chargingUpdatedAt = persisted.caseChargingUpdatedAt,
+                            nowMillis = uiState.nowMillis,
+                            percentageFreshness = uiState.caseFreshness,
+                            chargingFreshness = uiState.caseChargingFreshness,
+                            chargingState = persisted.caseChargingState,
+                            presence = persisted.casePresence
+                        ),
                         style = MonoSmallStyle,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -624,18 +659,16 @@ fun DeviceHubScreen(
             DeviceActionCard(
                 icon = Icons.Rounded.Headphones,
                 title = "Left Earbud",
-                subtitle = persisted.leftPercent?.let {
-                    val stateLabel = formatComponentStatusLabel(
-                        percentage = it,
-                        chargingState = persisted.leftChargingState,
-                        freshness = uiState.leftFreshness,
-                        chargingText = chargingLabel,
-                        notChargingText = notChargingLabel,
-                        chargingUnknownText = chargingUnknownLabel,
-                        unavailableText = unavailableLabel
-                    )
-                    "$it% · $stateLabel"
-                } ?: unavailableLabel,
+                subtitle = formatHubSubtitle(
+                    percentage = persisted.leftPercent,
+                    chargingState = persisted.leftChargingState,
+                    presence = persisted.leftPresence,
+                    freshness = uiState.leftFreshness,
+                    chargingLabel = chargingLabel,
+                    notChargingLabel = notChargingLabel,
+                    chargingUnknownLabel = chargingUnknownLabel,
+                    unavailableLabel = unavailableLabel
+                ),
                 onClick = onOpenLeftBudDetail,
                 testTag = "device_tab_left_bud"
             )
@@ -644,18 +677,16 @@ fun DeviceHubScreen(
             DeviceActionCard(
                 icon = Icons.Rounded.Headphones,
                 title = "Right Earbud",
-                subtitle = persisted.rightPercent?.let {
-                    val stateLabel = formatComponentStatusLabel(
-                        percentage = it,
-                        chargingState = persisted.rightChargingState,
-                        freshness = uiState.rightFreshness,
-                        chargingText = chargingLabel,
-                        notChargingText = notChargingLabel,
-                        chargingUnknownText = chargingUnknownLabel,
-                        unavailableText = unavailableLabel
-                    )
-                    "$it% · $stateLabel"
-                } ?: unavailableLabel,
+                subtitle = formatHubSubtitle(
+                    percentage = persisted.rightPercent,
+                    chargingState = persisted.rightChargingState,
+                    presence = persisted.rightPresence,
+                    freshness = uiState.rightFreshness,
+                    chargingLabel = chargingLabel,
+                    notChargingLabel = notChargingLabel,
+                    chargingUnknownLabel = chargingUnknownLabel,
+                    unavailableLabel = unavailableLabel
+                ),
                 onClick = onOpenRightBudDetail,
                 testTag = "device_tab_right_bud"
             )
@@ -664,18 +695,16 @@ fun DeviceHubScreen(
             DeviceActionCard(
                 icon = Icons.Rounded.BatteryStd,
                 title = "Charging Case",
-                subtitle = persisted.casePercent?.let {
-                    val stateLabel = formatComponentStatusLabel(
-                        percentage = it,
-                        chargingState = persisted.caseChargingState,
-                        freshness = uiState.caseFreshness,
-                        chargingText = chargingLabel,
-                        notChargingText = notChargingLabel,
-                        chargingUnknownText = chargingUnknownLabel,
-                        unavailableText = unavailableLabel
-                    )
-                    "$it% · $stateLabel"
-                } ?: unavailableLabel,
+                subtitle = formatHubSubtitle(
+                    percentage = persisted.casePercent,
+                    chargingState = persisted.caseChargingState,
+                    presence = persisted.casePresence,
+                    freshness = uiState.caseFreshness,
+                    chargingLabel = chargingLabel,
+                    notChargingLabel = notChargingLabel,
+                    chargingUnknownLabel = chargingUnknownLabel,
+                    unavailableLabel = unavailableLabel
+                ),
                 onClick = onOpenCaseDetail,
                 testTag = "device_tab_case"
             )
@@ -931,5 +960,33 @@ private fun TelemetryMetaRow(
             style = MonoSmallStyle,
             color = MaterialTheme.colorScheme.onSurface
         )
+    }
+}
+
+private fun formatHubSubtitle(
+    percentage: Int?,
+    chargingState: NoiseBleDecoder.ChargingState,
+    presence: ComponentPresence,
+    freshness: ReadingFreshness,
+    chargingLabel: String,
+    notChargingLabel: String,
+    chargingUnknownLabel: String,
+    unavailableLabel: String
+): String {
+    if (presence == ComponentPresence.ABSENT) return unavailableLabel
+    val stateLabel = formatComponentStatusLabel(
+        percentage = percentage,
+        chargingState = chargingState,
+        freshness = freshness,
+        chargingText = chargingLabel,
+        notChargingText = notChargingLabel,
+        chargingUnknownText = chargingUnknownLabel,
+        unavailableText = unavailableLabel,
+        presence = presence
+    )
+    return when {
+        percentage != null -> "$percentage% · $stateLabel"
+        chargingState == NoiseBleDecoder.ChargingState.CHARGING -> "--% · $stateLabel"
+        else -> unavailableLabel
     }
 }

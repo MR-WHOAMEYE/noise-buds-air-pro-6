@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.ble.BlePipelineLogger
+import com.example.ble.HfpTelemetrySnapshot
 import com.example.ble.NoiseBleDecoder
 import com.example.ble.NoiseBleDecoder.ChargingState
 import kotlinx.coroutines.flow.Flow
@@ -31,7 +32,7 @@ private val Context.noiseBudsDataStore: DataStore<Preferences> by preferencesDat
  * Explicit freshness classification for telemetry readings.
  * - [LIVE]: Valid reading received within the freshness window (and in the active session when required).
  * - [STALE]: Cached last-known reading that is outside the freshness window or loaded from prior disk cache.
- * - [UNAVAILABLE]: No valid reading has ever been received for this component/device.
+ * - [UNAVAILABLE]: No valid reading has ever been received for this component/device (or component is absent).
  */
 enum class ReadingFreshness {
     LIVE,
@@ -60,31 +61,31 @@ data class BatteryHistoryPoint(
 
 /**
  * Process-scoped in-memory live-session markers (never persisted across cold restarts).
- * Tracks overall packet sync and each component independently so a partial packet cannot
- * erroneously mark an unrefreshed cached component as LIVE after a cold restart.
+ * Tracks percentage, charging, and presence freshness independently per component so a
+ * charging-only packet (0x70-0x7F or 0xFD) NEVER marks a cached percentage as LIVE.
  */
 data class LiveSessionMarkers(
     val overallSyncedAt: Long = 0L,
-    val rawLeftUpdatedAt: Long = 0L,
-    val rawRightUpdatedAt: Long = 0L,
-    val caseUpdatedAt: Long = 0L
+    val rawLeftPercentageAt: Long = 0L,
+    val rawLeftChargingAt: Long = 0L,
+    val rawLeftPresenceAt: Long = 0L,
+    val rawRightPercentageAt: Long = 0L,
+    val rawRightChargingAt: Long = 0L,
+    val rawRightPresenceAt: Long = 0L,
+    val casePercentageAt: Long = 0L,
+    val caseChargingAt: Long = 0L,
+    val casePresenceAt: Long = 0L
 )
 
 /**
- * Combined persisted + live-session telemetry state exposed by [BatteryRepository].
+ * Combined persisted + live-session unified telemetry state exposed by [BatteryRepository].
  * Default state strictly contains zero battery percentages (all null), [ChargingState.UNKNOWN],
- * and [ReadingFreshness.UNAVAILABLE].
+ * [ComponentPresence.UNKNOWN], and [ReadingFreshness.UNAVAILABLE].
  */
 data class PersistedBudsState(
-    val rawLeftPercent: Int? = null,
-    val rawLeftChargingState: ChargingState = ChargingState.UNKNOWN,
-    val rawLeftUpdatedAt: Long = 0L,
-    val rawRightPercent: Int? = null,
-    val rawRightChargingState: ChargingState = ChargingState.UNKNOWN,
-    val rawRightUpdatedAt: Long = 0L,
-    val casePercent: Int? = null,
-    val caseChargingState: ChargingState = ChargingState.UNKNOWN,
-    val caseUpdatedAt: Long = 0L,
+    val rawLeft: ComponentBatteryState = ComponentBatteryState(),
+    val rawRight: ComponentBatteryState = ComponentBatteryState(),
+    val chargingCase: ComponentBatteryState = ComponentBatteryState(),
     val lastSyncedAt: Long = 0L,
     val deviceName: String = NoiseBleDecoder.DEFAULT_DEVICE_NAME,
     val detectedMacAddress: String = "",
@@ -95,9 +96,15 @@ data class PersistedBudsState(
     val caseHistory: List<BatteryHistoryPoint> = emptyList(),
     // Runtime live-session tracking (never persisted across cold restarts)
     val liveSessionSyncedAt: Long = 0L,
-    val liveRawLeftSyncedAt: Long = 0L,
-    val liveRawRightSyncedAt: Long = 0L,
-    val liveCaseSyncedAt: Long = 0L,
+    val liveRawLeftPercentageAt: Long = 0L,
+    val liveRawLeftChargingAt: Long = 0L,
+    val liveRawLeftPresenceAt: Long = 0L,
+    val liveRawRightPercentageAt: Long = 0L,
+    val liveRawRightChargingAt: Long = 0L,
+    val liveRawRightPresenceAt: Long = 0L,
+    val liveCasePercentageAt: Long = 0L,
+    val liveCaseChargingAt: Long = 0L,
+    val liveCasePresenceAt: Long = 0L,
     // Latest manual/widget refresh outcome
     val lastRefreshStatus: RefreshOutcomeStatus = RefreshOutcomeStatus.NONE,
     val lastRefreshMessage: String = "",
@@ -110,41 +117,74 @@ data class PersistedBudsState(
     val autoScanEnabled: Boolean = true,
     val scanDurationSeconds: Int = 15
 ) {
-    val leftPercent: Int?
-        get() = if (swapLeftRight) rawRightPercent else rawLeftPercent
+    // Presentation-layer component projections (apply swapLeftRight only here, never in BLE decoder)
+    val leftComponent: ComponentBatteryState
+        get() = if (swapLeftRight) rawRight else rawLeft
 
-    val leftChargingState: ChargingState
-        get() = if (swapLeftRight) rawRightChargingState else rawLeftChargingState
+    val rightComponent: ComponentBatteryState
+        get() = if (swapLeftRight) rawLeft else rawRight
 
-    val leftCharging: Boolean
-        get() = leftChargingState == ChargingState.CHARGING
+    val caseComponent: ComponentBatteryState
+        get() = chargingCase
 
-    val leftUpdatedAt: Long
-        get() = if (swapLeftRight) rawRightUpdatedAt else rawLeftUpdatedAt
+    // Raw channel accessors
+    val rawLeftPercent: Int? get() = rawLeft.percentage
+    val rawLeftChargingState: ChargingState get() = rawLeft.chargingState
+    val rawLeftUpdatedAt: Long get() = rawLeft.percentageUpdatedAt ?: 0L
 
-    val leftLiveSessionSyncedAt: Long
-        get() = if (swapLeftRight) liveRawRightSyncedAt else liveRawLeftSyncedAt
+    val rawRightPercent: Int? get() = rawRight.percentage
+    val rawRightChargingState: ChargingState get() = rawRight.chargingState
+    val rawRightUpdatedAt: Long get() = rawRight.percentageUpdatedAt ?: 0L
 
-    val rightPercent: Int?
-        get() = if (swapLeftRight) rawLeftPercent else rawRightPercent
+    // Presentation-mapped Left accessors
+    val leftPercent: Int? get() = leftComponent.percentage
+    val leftChargingState: ChargingState get() = leftComponent.chargingState
+    val leftCharging: Boolean get() = leftComponent.isCharging
+    val leftPresence: ComponentPresence get() = leftComponent.presence
+    val leftUpdatedAt: Long get() = leftComponent.percentageUpdatedAt ?: 0L
+    val leftChargingUpdatedAt: Long get() = leftComponent.chargingUpdatedAt ?: 0L
 
-    val rightChargingState: ChargingState
-        get() = if (swapLeftRight) rawLeftChargingState else rawRightChargingState
+    val leftLivePercentageAt: Long
+        get() = if (swapLeftRight) liveRawRightPercentageAt else liveRawLeftPercentageAt
+    val leftLiveChargingAt: Long
+        get() = if (swapLeftRight) liveRawRightChargingAt else liveRawLeftChargingAt
+    val leftLivePresenceAt: Long
+        get() = if (swapLeftRight) liveRawRightPresenceAt else liveRawLeftPresenceAt
 
-    val rightCharging: Boolean
-        get() = rightChargingState == ChargingState.CHARGING
+    // Presentation-mapped Right accessors
+    val rightPercent: Int? get() = rightComponent.percentage
+    val rightChargingState: ChargingState get() = rightComponent.chargingState
+    val rightCharging: Boolean get() = rightComponent.isCharging
+    val rightPresence: ComponentPresence get() = rightComponent.presence
+    val rightUpdatedAt: Long get() = rightComponent.percentageUpdatedAt ?: 0L
+    val rightChargingUpdatedAt: Long get() = rightComponent.chargingUpdatedAt ?: 0L
 
-    val rightUpdatedAt: Long
-        get() = if (swapLeftRight) rawLeftUpdatedAt else rawRightUpdatedAt
+    val rightLivePercentageAt: Long
+        get() = if (swapLeftRight) liveRawLeftPercentageAt else liveRawRightPercentageAt
+    val rightLiveChargingAt: Long
+        get() = if (swapLeftRight) liveRawLeftChargingAt else liveRawRightChargingAt
+    val rightLivePresenceAt: Long
+        get() = if (swapLeftRight) liveRawLeftPresenceAt else liveRawRightPresenceAt
 
-    val rightLiveSessionSyncedAt: Long
-        get() = if (swapLeftRight) liveRawLeftSyncedAt else liveRawRightSyncedAt
-
-    val caseCharging: Boolean
-        get() = caseChargingState == ChargingState.CHARGING
+    // Charging Case accessors
+    val casePercent: Int? get() = chargingCase.percentage
+    val caseChargingState: ChargingState get() = chargingCase.chargingState
+    val caseCharging: Boolean get() = chargingCase.isCharging
+    val casePresence: ComponentPresence get() = chargingCase.presence
+    val caseUpdatedAt: Long get() = chargingCase.percentageUpdatedAt ?: 0L
+    val caseChargingUpdatedAt: Long get() = chargingCase.chargingUpdatedAt ?: 0L
 
     val hasAnyBatteryData: Boolean
-        get() = leftPercent != null || rightPercent != null || casePercent != null
+        get() = leftComponent.hasValidPercentage ||
+            rightComponent.hasValidPercentage ||
+            caseComponent.hasValidPercentage
+
+    val hasAnyTelemetryActivity: Boolean
+        get() = hasAnyBatteryData ||
+            leftCharging || rightCharging || caseCharging ||
+            leftPresence == ComponentPresence.ABSENT ||
+            rightPresence == ComponentPresence.ABSENT ||
+            casePresence == ComponentPresence.ABSENT
 
     val hasLiveReadingInSession: Boolean
         get() = liveSessionSyncedAt > 0L
@@ -157,50 +197,50 @@ data class PersistedBudsState(
             NoiseBleDecoder.isValidMacAddress(detectedMacAddress) &&
             !detectedMacAddress.equals(targetMacAddress.trim(), ignoreCase = true)
 
-    fun componentFreshness(
-        percentage: Int?,
-        updatedAtMillis: Long,
-        componentLiveSyncedAt: Long,
-        nowMillis: Long,
-        requireLiveSession: Boolean = false
-    ): ReadingFreshness {
-        if (percentage == null || updatedAtMillis <= 0L) return ReadingFreshness.UNAVAILABLE
-        val ageMs = nowMillis - updatedAtMillis
-        val withinWindow = ageMs in 0L..BatteryRepository.FRESHNESS_WINDOW_MS
-        if (!withinWindow) return ReadingFreshness.STALE
-        if (requireLiveSession && componentLiveSyncedAt <= 0L) return ReadingFreshness.STALE
-        return ReadingFreshness.LIVE
-    }
-
     fun leftFreshness(nowMillis: Long, requireLiveSession: Boolean = false): ReadingFreshness =
-        componentFreshness(
-            percentage = leftPercent,
-            updatedAtMillis = leftUpdatedAt,
-            componentLiveSyncedAt = leftLiveSessionSyncedAt,
+        leftComponent.percentageFreshness(
             nowMillis = nowMillis,
+            liveSessionPercentageAt = leftLivePercentageAt,
+            requireLiveSession = requireLiveSession
+        )
+
+    fun leftChargingFreshness(nowMillis: Long, requireLiveSession: Boolean = false): ReadingFreshness =
+        leftComponent.chargingFreshness(
+            nowMillis = nowMillis,
+            liveSessionChargingAt = leftLiveChargingAt,
             requireLiveSession = requireLiveSession
         )
 
     fun rightFreshness(nowMillis: Long, requireLiveSession: Boolean = false): ReadingFreshness =
-        componentFreshness(
-            percentage = rightPercent,
-            updatedAtMillis = rightUpdatedAt,
-            componentLiveSyncedAt = rightLiveSessionSyncedAt,
+        rightComponent.percentageFreshness(
             nowMillis = nowMillis,
+            liveSessionPercentageAt = rightLivePercentageAt,
+            requireLiveSession = requireLiveSession
+        )
+
+    fun rightChargingFreshness(nowMillis: Long, requireLiveSession: Boolean = false): ReadingFreshness =
+        rightComponent.chargingFreshness(
+            nowMillis = nowMillis,
+            liveSessionChargingAt = rightLiveChargingAt,
             requireLiveSession = requireLiveSession
         )
 
     fun caseFreshness(nowMillis: Long, requireLiveSession: Boolean = false): ReadingFreshness =
-        componentFreshness(
-            percentage = casePercent,
-            updatedAtMillis = caseUpdatedAt,
-            componentLiveSyncedAt = liveCaseSyncedAt,
+        caseComponent.percentageFreshness(
             nowMillis = nowMillis,
+            liveSessionPercentageAt = liveCasePercentageAt,
+            requireLiveSession = requireLiveSession
+        )
+
+    fun caseChargingFreshness(nowMillis: Long, requireLiveSession: Boolean = false): ReadingFreshness =
+        caseComponent.chargingFreshness(
+            nowMillis = nowMillis,
+            liveSessionChargingAt = liveCaseChargingAt,
             requireLiveSession = requireLiveSession
         )
 
     fun overallFreshness(nowMillis: Long, requireLiveSession: Boolean = false): ReadingFreshness {
-        if (!hasAnyBatteryData || lastSyncedAt <= 0L) return ReadingFreshness.UNAVAILABLE
+        if (!hasAnyTelemetryActivity || lastSyncedAt <= 0L) return ReadingFreshness.UNAVAILABLE
         val ageMs = nowMillis - lastSyncedAt
         val withinWindow = ageMs in 0L..BatteryRepository.FRESHNESS_WINDOW_MS
         if (!withinWindow) return ReadingFreshness.STALE
@@ -209,15 +249,21 @@ data class PersistedBudsState(
     }
 
     fun formatNotificationSummary(): String {
-        val l = formatSummaryValue(leftPercent, leftChargingState)
-        val r = formatSummaryValue(rightPercent, rightChargingState)
-        val c = formatSummaryValue(casePercent, caseChargingState)
+        val l = formatSummaryValue(leftComponent)
+        val r = formatSummaryValue(rightComponent)
+        val c = formatSummaryValue(caseComponent)
         return "L: $l | R: $r | Case: $c"
     }
 
-    private fun formatSummaryValue(percent: Int?, chargingState: ChargingState): String {
-        val value = percent ?: return "--"
-        return if (chargingState == ChargingState.CHARGING) "$value%+" else "$value%"
+    private fun formatSummaryValue(component: ComponentBatteryState): String {
+        if (component.presence == ComponentPresence.ABSENT) return "--"
+        val pct = component.percentage
+        return when {
+            pct != null && component.isCharging -> "$pct%+"
+            pct != null -> "$pct%"
+            component.isCharging -> "--%+"
+            else -> "--"
+        }
     }
 }
 
@@ -235,20 +281,41 @@ private class DataStoreTelemetryStore(
 ) : TelemetryPreferencesStore {
 
     private object Keys {
+        // Left component
         val LEFT_PERCENT = intPreferencesKey("left_percent")
         val LEFT_CHARGING_LEGACY = booleanPreferencesKey("left_charging")
         val LEFT_CHARGING_STATE = stringPreferencesKey("left_charging_state")
+        val LEFT_PRESENCE = stringPreferencesKey("left_presence")
+        val LEFT_PCT_SOURCE = stringPreferencesKey("left_pct_source")
+        val LEFT_CHG_SOURCE = stringPreferencesKey("left_chg_source")
         val LEFT_UPDATED_AT = longPreferencesKey("left_updated_at")
+        val LEFT_CHG_UPDATED_AT = longPreferencesKey("left_chg_updated_at")
+        val LEFT_PRESENCE_UPDATED_AT = longPreferencesKey("left_presence_updated_at")
+        val LEFT_RAW_BLE = intPreferencesKey("left_raw_ble")
 
+        // Right component
         val RIGHT_PERCENT = intPreferencesKey("right_percent")
         val RIGHT_CHARGING_LEGACY = booleanPreferencesKey("right_charging")
         val RIGHT_CHARGING_STATE = stringPreferencesKey("right_charging_state")
+        val RIGHT_PRESENCE = stringPreferencesKey("right_presence")
+        val RIGHT_PCT_SOURCE = stringPreferencesKey("right_pct_source")
+        val RIGHT_CHG_SOURCE = stringPreferencesKey("right_chg_source")
         val RIGHT_UPDATED_AT = longPreferencesKey("right_updated_at")
+        val RIGHT_CHG_UPDATED_AT = longPreferencesKey("right_chg_updated_at")
+        val RIGHT_PRESENCE_UPDATED_AT = longPreferencesKey("right_presence_updated_at")
+        val RIGHT_RAW_BLE = intPreferencesKey("right_raw_ble")
 
+        // Charging Case component
         val CASE_PERCENT = intPreferencesKey("case_percent")
         val CASE_CHARGING_LEGACY = booleanPreferencesKey("case_charging")
         val CASE_CHARGING_STATE = stringPreferencesKey("case_charging_state")
+        val CASE_PRESENCE = stringPreferencesKey("case_presence")
+        val CASE_PCT_SOURCE = stringPreferencesKey("case_pct_source")
+        val CASE_CHG_SOURCE = stringPreferencesKey("case_chg_source")
         val CASE_UPDATED_AT = longPreferencesKey("case_updated_at")
+        val CASE_CHG_UPDATED_AT = longPreferencesKey("case_chg_updated_at")
+        val CASE_PRESENCE_UPDATED_AT = longPreferencesKey("case_presence_updated_at")
+        val CASE_RAW_BLE = intPreferencesKey("case_raw_ble")
 
         val LAST_SYNCED_AT = longPreferencesKey("last_synced_at")
         val DEVICE_NAME = stringPreferencesKey("device_name")
@@ -279,33 +346,138 @@ private class DataStoreTelemetryStore(
         dataStore.edit { prefs ->
             val current = fromPreferences(prefs)
             val updated = transform(current)
+            if (updated == current) return@edit
             writePreferences(prefs, updated)
         }
     }
 
-    private fun parseChargingState(
+    private fun parseChargingBool(
         rawState: String?,
         legacyBool: Boolean?,
         hasPercent: Boolean,
         allowLegacyMigration: Boolean
-    ): ChargingState {
+    ): Boolean? {
         rawState?.let {
-            runCatching { ChargingState.valueOf(it) }.getOrNull()?.let { parsed -> return parsed }
+            val parsed = runCatching { ChargingState.valueOf(it) }.getOrNull()
+            return when (parsed) {
+                ChargingState.CHARGING -> true
+                ChargingState.NOT_CHARGING -> false
+                ChargingState.UNKNOWN, null -> null
+            }
         }
         if (allowLegacyMigration && hasPercent && legacyBool != null) {
-            return if (legacyBool) ChargingState.CHARGING else ChargingState.NOT_CHARGING
+            return legacyBool
         }
-        return ChargingState.UNKNOWN
+        return null
+    }
+
+    private fun parseSource(raw: String?, fallbackIfPresent: Boolean): BatterySource {
+        raw?.let {
+            runCatching { BatterySource.valueOf(it) }.getOrNull()?.let { parsed -> return parsed }
+        }
+        return if (fallbackIfPresent) BatterySource.BLE else BatterySource.NONE
+    }
+
+    private fun parsePresence(raw: String?, hasData: Boolean): ComponentPresence {
+        raw?.let {
+            runCatching { ComponentPresence.valueOf(it) }.getOrNull()?.let { parsed -> return parsed }
+        }
+        return if (hasData) ComponentPresence.PRESENT else ComponentPresence.UNKNOWN
+    }
+
+    private fun readComponent(
+        prefs: Preferences,
+        pctKey: Preferences.Key<Int>,
+        chgStateKey: Preferences.Key<String>,
+        chgLegacyKey: Preferences.Key<Boolean>,
+        presenceKey: Preferences.Key<String>,
+        pctSourceKey: Preferences.Key<String>,
+        chgSourceKey: Preferences.Key<String>,
+        pctTsKey: Preferences.Key<Long>,
+        chgTsKey: Preferences.Key<Long>,
+        presenceTsKey: Preferences.Key<Long>,
+        rawBleKey: Preferences.Key<Int>,
+        allowLegacyMigration: Boolean
+    ): ComponentBatteryState {
+        val pct = prefs[pctKey]
+        val charging = parseChargingBool(
+            rawState = prefs[chgStateKey],
+            legacyBool = prefs[chgLegacyKey],
+            hasPercent = pct != null,
+            allowLegacyMigration = allowLegacyMigration
+        )
+        val presence = parsePresence(prefs[presenceKey], hasData = pct != null || charging != null)
+        val pctUpdatedAt = prefs[pctTsKey]?.takeIf { it > 0L }
+        val chgUpdatedAt = prefs[chgTsKey]?.takeIf { it > 0L }
+            ?: if (charging != null) pctUpdatedAt else null
+        val presenceUpdatedAt = prefs[presenceTsKey]?.takeIf { it > 0L }
+            ?: if (presence != ComponentPresence.UNKNOWN) (chgUpdatedAt ?: pctUpdatedAt) else null
+
+        return ComponentBatteryState(
+            percentage = if (presence == ComponentPresence.ABSENT) null else pct,
+            charging = charging,
+            presence = presence,
+            percentageSource = parseSource(prefs[pctSourceKey], fallbackIfPresent = pct != null),
+            chargingSource = parseSource(prefs[chgSourceKey], fallbackIfPresent = charging != null),
+            percentageUpdatedAt = if (pct != null && presence != ComponentPresence.ABSENT) pctUpdatedAt else null,
+            chargingUpdatedAt = if (charging != null) chgUpdatedAt else null,
+            presenceUpdatedAt = if (presence != ComponentPresence.UNKNOWN) presenceUpdatedAt else null,
+            rawBleValue = prefs[rawBleKey]
+        )
+    }
+
+    private fun writeComponent(
+        prefs: MutablePreferences,
+        component: ComponentBatteryState,
+        pctKey: Preferences.Key<Int>,
+        chgStateKey: Preferences.Key<String>,
+        chgLegacyKey: Preferences.Key<Boolean>,
+        presenceKey: Preferences.Key<String>,
+        pctSourceKey: Preferences.Key<String>,
+        chgSourceKey: Preferences.Key<String>,
+        pctTsKey: Preferences.Key<Long>,
+        chgTsKey: Preferences.Key<Long>,
+        presenceTsKey: Preferences.Key<Long>,
+        rawBleKey: Preferences.Key<Int>
+    ) {
+        setOrRemove(prefs, pctKey, component.percentage)
+        setOrRemove(prefs, pctTsKey, component.percentageUpdatedAt?.takeIf { it > 0L })
+        if (component.percentage != null && component.percentageSource != BatterySource.NONE) {
+            prefs[pctSourceKey] = component.percentageSource.name
+        } else {
+            prefs.remove(pctSourceKey)
+        }
+
+        if (component.charging != null) {
+            prefs[chgStateKey] = component.chargingState.name
+            setOrRemove(prefs, chgTsKey, component.chargingUpdatedAt?.takeIf { it > 0L })
+            if (component.chargingSource != BatterySource.NONE) {
+                prefs[chgSourceKey] = component.chargingSource.name
+            } else {
+                prefs.remove(chgSourceKey)
+            }
+        } else {
+            prefs.remove(chgStateKey)
+            prefs.remove(chgTsKey)
+            prefs.remove(chgSourceKey)
+        }
+        prefs.remove(chgLegacyKey)
+
+        if (component.presence != ComponentPresence.UNKNOWN) {
+            prefs[presenceKey] = component.presence.name
+            setOrRemove(prefs, presenceTsKey, component.presenceUpdatedAt?.takeIf { it > 0L })
+        } else {
+            prefs.remove(presenceKey)
+            prefs.remove(presenceTsKey)
+        }
+
+        setOrRemove(prefs, rawBleKey, component.rawBleValue)
     }
 
     private fun fromPreferences(prefs: Preferences): PersistedBudsState {
         val refreshStatus = prefs[Keys.LAST_REFRESH_STATUS]
             ?.let { raw -> runCatching { RefreshOutcomeStatus.valueOf(raw) }.getOrNull() }
             ?: RefreshOutcomeStatus.NONE
-
-        val leftPct = prefs[Keys.LEFT_PERCENT]
-        val rightPct = prefs[Keys.RIGHT_PERCENT]
-        val casePct = prefs[Keys.CASE_PERCENT]
 
         val onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false
         val storedTargetMac = prefs[Keys.TARGET_MAC]?.trim()?.uppercase().orEmpty()
@@ -322,31 +494,48 @@ private class DataStoreTelemetryStore(
         }
 
         return PersistedBudsState(
-            rawLeftPercent = leftPct,
-            rawLeftChargingState = parseChargingState(
-                rawState = prefs[Keys.LEFT_CHARGING_STATE],
-                legacyBool = prefs[Keys.LEFT_CHARGING_LEGACY],
-                hasPercent = leftPct != null,
+            rawLeft = readComponent(
+                prefs = prefs,
+                pctKey = Keys.LEFT_PERCENT,
+                chgStateKey = Keys.LEFT_CHARGING_STATE,
+                chgLegacyKey = Keys.LEFT_CHARGING_LEGACY,
+                presenceKey = Keys.LEFT_PRESENCE,
+                pctSourceKey = Keys.LEFT_PCT_SOURCE,
+                chgSourceKey = Keys.LEFT_CHG_SOURCE,
+                pctTsKey = Keys.LEFT_UPDATED_AT,
+                chgTsKey = Keys.LEFT_CHG_UPDATED_AT,
+                presenceTsKey = Keys.LEFT_PRESENCE_UPDATED_AT,
+                rawBleKey = Keys.LEFT_RAW_BLE,
                 allowLegacyMigration = true
             ),
-            rawLeftUpdatedAt = prefs[Keys.LEFT_UPDATED_AT] ?: 0L,
-            rawRightPercent = rightPct,
-            rawRightChargingState = parseChargingState(
-                rawState = prefs[Keys.RIGHT_CHARGING_STATE],
-                legacyBool = prefs[Keys.RIGHT_CHARGING_LEGACY],
-                hasPercent = rightPct != null,
+            rawRight = readComponent(
+                prefs = prefs,
+                pctKey = Keys.RIGHT_PERCENT,
+                chgStateKey = Keys.RIGHT_CHARGING_STATE,
+                chgLegacyKey = Keys.RIGHT_CHARGING_LEGACY,
+                presenceKey = Keys.RIGHT_PRESENCE,
+                pctSourceKey = Keys.RIGHT_PCT_SOURCE,
+                chgSourceKey = Keys.RIGHT_CHG_SOURCE,
+                pctTsKey = Keys.RIGHT_UPDATED_AT,
+                chgTsKey = Keys.RIGHT_CHG_UPDATED_AT,
+                presenceTsKey = Keys.RIGHT_PRESENCE_UPDATED_AT,
+                rawBleKey = Keys.RIGHT_RAW_BLE,
                 allowLegacyMigration = true
             ),
-            rawRightUpdatedAt = prefs[Keys.RIGHT_UPDATED_AT] ?: 0L,
-            casePercent = casePct,
-            // Never inherit unverified legacy boolean case_charging; default to UNKNOWN
-            caseChargingState = parseChargingState(
-                rawState = prefs[Keys.CASE_CHARGING_STATE],
-                legacyBool = null,
-                hasPercent = casePct != null,
+            chargingCase = readComponent(
+                prefs = prefs,
+                pctKey = Keys.CASE_PERCENT,
+                chgStateKey = Keys.CASE_CHARGING_STATE,
+                chgLegacyKey = Keys.CASE_CHARGING_LEGACY,
+                presenceKey = Keys.CASE_PRESENCE,
+                pctSourceKey = Keys.CASE_PCT_SOURCE,
+                chgSourceKey = Keys.CASE_CHG_SOURCE,
+                pctTsKey = Keys.CASE_UPDATED_AT,
+                chgTsKey = Keys.CASE_CHG_UPDATED_AT,
+                presenceTsKey = Keys.CASE_PRESENCE_UPDATED_AT,
+                rawBleKey = Keys.CASE_RAW_BLE,
                 allowLegacyMigration = false
             ),
-            caseUpdatedAt = prefs[Keys.CASE_UPDATED_AT] ?: 0L,
             lastSyncedAt = prefs[Keys.LAST_SYNCED_AT] ?: 0L,
             deviceName = resolvedDeviceName,
             detectedMacAddress = prefs[Keys.DETECTED_MAC] ?: "",
@@ -368,35 +557,48 @@ private class DataStoreTelemetryStore(
     }
 
     private fun writePreferences(prefs: MutablePreferences, state: PersistedBudsState) {
-        setOrRemove(prefs, Keys.LEFT_PERCENT, state.rawLeftPercent)
-        if (state.rawLeftPercent != null) {
-            prefs[Keys.LEFT_CHARGING_STATE] = state.rawLeftChargingState.name
-            prefs[Keys.LEFT_UPDATED_AT] = state.rawLeftUpdatedAt
-        } else {
-            prefs.remove(Keys.LEFT_CHARGING_STATE)
-            prefs.remove(Keys.LEFT_UPDATED_AT)
-        }
-        prefs.remove(Keys.LEFT_CHARGING_LEGACY)
-
-        setOrRemove(prefs, Keys.RIGHT_PERCENT, state.rawRightPercent)
-        if (state.rawRightPercent != null) {
-            prefs[Keys.RIGHT_CHARGING_STATE] = state.rawRightChargingState.name
-            prefs[Keys.RIGHT_UPDATED_AT] = state.rawRightUpdatedAt
-        } else {
-            prefs.remove(Keys.RIGHT_CHARGING_STATE)
-            prefs.remove(Keys.RIGHT_UPDATED_AT)
-        }
-        prefs.remove(Keys.RIGHT_CHARGING_LEGACY)
-
-        setOrRemove(prefs, Keys.CASE_PERCENT, state.casePercent)
-        if (state.casePercent != null) {
-            prefs[Keys.CASE_CHARGING_STATE] = state.caseChargingState.name
-            prefs[Keys.CASE_UPDATED_AT] = state.caseUpdatedAt
-        } else {
-            prefs.remove(Keys.CASE_CHARGING_STATE)
-            prefs.remove(Keys.CASE_UPDATED_AT)
-        }
-        prefs.remove(Keys.CASE_CHARGING_LEGACY)
+        writeComponent(
+            prefs = prefs,
+            component = state.rawLeft,
+            pctKey = Keys.LEFT_PERCENT,
+            chgStateKey = Keys.LEFT_CHARGING_STATE,
+            chgLegacyKey = Keys.LEFT_CHARGING_LEGACY,
+            presenceKey = Keys.LEFT_PRESENCE,
+            pctSourceKey = Keys.LEFT_PCT_SOURCE,
+            chgSourceKey = Keys.LEFT_CHG_SOURCE,
+            pctTsKey = Keys.LEFT_UPDATED_AT,
+            chgTsKey = Keys.LEFT_CHG_UPDATED_AT,
+            presenceTsKey = Keys.LEFT_PRESENCE_UPDATED_AT,
+            rawBleKey = Keys.LEFT_RAW_BLE
+        )
+        writeComponent(
+            prefs = prefs,
+            component = state.rawRight,
+            pctKey = Keys.RIGHT_PERCENT,
+            chgStateKey = Keys.RIGHT_CHARGING_STATE,
+            chgLegacyKey = Keys.RIGHT_CHARGING_LEGACY,
+            presenceKey = Keys.RIGHT_PRESENCE,
+            pctSourceKey = Keys.RIGHT_PCT_SOURCE,
+            chgSourceKey = Keys.RIGHT_CHG_SOURCE,
+            pctTsKey = Keys.RIGHT_UPDATED_AT,
+            chgTsKey = Keys.RIGHT_CHG_UPDATED_AT,
+            presenceTsKey = Keys.RIGHT_PRESENCE_UPDATED_AT,
+            rawBleKey = Keys.RIGHT_RAW_BLE
+        )
+        writeComponent(
+            prefs = prefs,
+            component = state.chargingCase,
+            pctKey = Keys.CASE_PERCENT,
+            chgStateKey = Keys.CASE_CHARGING_STATE,
+            chgLegacyKey = Keys.CASE_CHARGING_LEGACY,
+            presenceKey = Keys.CASE_PRESENCE,
+            pctSourceKey = Keys.CASE_PCT_SOURCE,
+            chgSourceKey = Keys.CASE_CHG_SOURCE,
+            pctTsKey = Keys.CASE_UPDATED_AT,
+            chgTsKey = Keys.CASE_CHG_UPDATED_AT,
+            presenceTsKey = Keys.CASE_PRESENCE_UPDATED_AT,
+            rawBleKey = Keys.CASE_RAW_BLE
+        )
 
         if (state.lastSyncedAt > 0L) {
             prefs[Keys.LAST_SYNCED_AT] = state.lastSyncedAt
@@ -482,25 +684,30 @@ class BatteryRepository internal constructor(
     }.map { (persisted, live, _) ->
         persisted.copy(
             liveSessionSyncedAt = live.overallSyncedAt,
-            liveRawLeftSyncedAt = live.rawLeftUpdatedAt,
-            liveRawRightSyncedAt = live.rawRightUpdatedAt,
-            liveCaseSyncedAt = live.caseUpdatedAt
+            liveRawLeftPercentageAt = live.rawLeftPercentageAt,
+            liveRawLeftChargingAt = live.rawLeftChargingAt,
+            liveRawLeftPresenceAt = live.rawLeftPresenceAt,
+            liveRawRightPercentageAt = live.rawRightPercentageAt,
+            liveRawRightChargingAt = live.rawRightChargingAt,
+            liveRawRightPresenceAt = live.rawRightPresenceAt,
+            liveCasePercentageAt = live.casePercentageAt,
+            liveCaseChargingAt = live.caseChargingAt,
+            liveCasePresenceAt = live.casePresenceAt
         )
     }.distinctUntilChanged()
 
     suspend fun getCurrentState(): PersistedBudsState = stateFlow.first()
 
     /**
-     * Persists a decoded BLE telemetry packet ONLY when:
-     * 1. [packet.hasAnyReading] is true (never commits empty/all-unknown frames), AND
-     * 2. Device identity passes validation against configured MAC or exact "Noise Air Buds Pro 6" name.
+     * Merges and persists a decoded BLE 0x4351 packet (with optional current HFP snapshot for
+     * charging-status enrichment) atomically via [HybridBatteryMerger].
      *
      * Isolation & freshness guarantees:
-     * - Missing or unknown components preserve their previous cached percentage, charging state,
-     *   and original timestamp (never overwritten with 0% or refreshed).
-     * - Case charging state is never inferred from percentage deltas; it stays [ChargingState.UNKNOWN].
-     * - Live-session markers are updated ONLY after durable DataStore persistence completes, and
-     *   published atomically with the persisted snapshot so no contradictory STALE state is emitted.
+     * - Direct numeric BLE bytes update percentage, charging (= false), presence, and timestamps.
+     * - Charging-status BLE bytes (0x70-0x7F, 0xFD) update charging (= true) and chargingUpdatedAt
+     *   WITHOUT touching percentageUpdatedAt or live-session percentage markers when preserving a cached value.
+     * - Absent BLE bytes (0xFF) set percentage = null, charging = false, presence = ABSENT.
+     * - Unknown or omitted components preserve prior cached state and original timestamps.
      */
     suspend fun saveDecodedPacket(
         packet: NoiseBleDecoder.DecodedBatteryPacket,
@@ -508,10 +715,11 @@ class BatteryRepository internal constructor(
         deviceName: String?,
         rssi: Int?,
         timestampMillis: Long = System.currentTimeMillis(),
-        identityMatch: NoiseBleDecoder.IdentityValidationResult.Accepted? = null
+        identityMatch: NoiseBleDecoder.IdentityValidationResult.Accepted? = null,
+        hfpSnapshot: HfpTelemetrySnapshot? = null
     ): Boolean {
         if (!packet.hasAnyReading) {
-            BlePipelineLogger.warn("repo_reject reason=\"Packet contains no valid battery readings\" mac=$macAddress")
+            BlePipelineLogger.warn("repo_reject reason=\"Packet contains no actionable battery readings\" mac=$macAddress")
             return false
         }
 
@@ -522,6 +730,8 @@ class BatteryRepository internal constructor(
         }
 
         var committed = false
+        var mergedResult: HybridBatteryMerger.MergedDeviceSnapshot? = null
+
         commitMutex.withLock {
             commitInProgress.value = true
             try {
@@ -540,32 +750,43 @@ class BatteryRepository internal constructor(
                         }
                     }
 
-                    val updatedHistory = packet.chargingCase?.let { c ->
+                    val matchingHfp = hfpSnapshot?.takeIf {
+                        it.targetMacAddress.isBlank() ||
+                            it.targetMacAddress.equals(current.targetMacAddress.trim(), ignoreCase = true)
+                    }
+
+                    val merged = HybridBatteryMerger.mergeBlePacket(
+                        currentLeft = current.rawLeft,
+                        currentRight = current.rawRight,
+                        currentCase = current.chargingCase,
+                        packet = packet,
+                        hfpSnapshot = matchingHfp,
+                        timestampMillis = timestampMillis
+                    )
+                    mergedResult = merged
+
+                    val updatedHistory = if (merged.casePercentageUpdated && merged.chargingCase.percentage != null) {
+                        val casePct = merged.chargingCase.percentage
                         val existing = current.caseHistory.toMutableList()
                         val lastPoint = existing.lastOrNull()
                         val shouldRecord = lastPoint == null ||
-                            lastPoint.percentage != c.percentage ||
+                            lastPoint.percentage != casePct ||
                             (timestampMillis - lastPoint.timestampMillis) >= HISTORY_MIN_INTERVAL_MS
                         if (shouldRecord) {
-                            existing.add(BatteryHistoryPoint(timestampMillis, c.percentage))
+                            existing.add(BatteryHistoryPoint(timestampMillis, casePct))
                             existing.takeLast(MAX_HISTORY_POINTS)
                         } else {
                             existing
                         }
-                    } ?: current.caseHistory
+                    } else {
+                        current.caseHistory
+                    }
 
                     committed = true
                     current.copy(
-                        rawLeftPercent = packet.left?.percentage ?: current.rawLeftPercent,
-                        rawLeftChargingState = packet.left?.chargingState ?: current.rawLeftChargingState,
-                        rawLeftUpdatedAt = if (packet.left != null) timestampMillis else current.rawLeftUpdatedAt,
-                        rawRightPercent = packet.right?.percentage ?: current.rawRightPercent,
-                        rawRightChargingState = packet.right?.chargingState ?: current.rawRightChargingState,
-                        rawRightUpdatedAt = if (packet.right != null) timestampMillis else current.rawRightUpdatedAt,
-                        casePercent = packet.chargingCase?.percentage ?: current.casePercent,
-                        // Never infer case charging from percentage changes; keep decoded ChargingState (UNKNOWN)
-                        caseChargingState = packet.chargingCase?.chargingState ?: current.caseChargingState,
-                        caseUpdatedAt = if (packet.chargingCase != null) timestampMillis else current.caseUpdatedAt,
+                        rawLeft = merged.rawLeft,
+                        rawRight = merged.rawRight,
+                        chargingCase = merged.chargingCase,
                         lastSyncedAt = timestampMillis,
                         deviceName = deviceName?.takeIf { it.isNotBlank() } ?: current.deviceName,
                         detectedMacAddress = validatedIdentity.normalizedMac,
@@ -580,13 +801,20 @@ class BatteryRepository internal constructor(
                     )
                 }
 
-                if (committed) {
-                    val prevMarkers = _liveSessionMarkers.value
-                    _liveSessionMarkers.value = prevMarkers.copy(
+                val merged = mergedResult
+                if (committed && merged != null) {
+                    val prev = _liveSessionMarkers.value
+                    _liveSessionMarkers.value = prev.copy(
                         overallSyncedAt = timestampMillis,
-                        rawLeftUpdatedAt = if (packet.left != null) timestampMillis else prevMarkers.rawLeftUpdatedAt,
-                        rawRightUpdatedAt = if (packet.right != null) timestampMillis else prevMarkers.rawRightUpdatedAt,
-                        caseUpdatedAt = if (packet.chargingCase != null) timestampMillis else prevMarkers.caseUpdatedAt
+                        rawLeftPercentageAt = if (merged.leftPercentageUpdated) timestampMillis else prev.rawLeftPercentageAt,
+                        rawLeftChargingAt = if (merged.leftChargingUpdated) timestampMillis else prev.rawLeftChargingAt,
+                        rawLeftPresenceAt = if (merged.leftPresenceUpdated) timestampMillis else prev.rawLeftPresenceAt,
+                        rawRightPercentageAt = if (merged.rightPercentageUpdated) timestampMillis else prev.rawRightPercentageAt,
+                        rawRightChargingAt = if (merged.rightChargingUpdated) timestampMillis else prev.rawRightChargingAt,
+                        rawRightPresenceAt = if (merged.rightPresenceUpdated) timestampMillis else prev.rawRightPresenceAt,
+                        casePercentageAt = if (merged.casePercentageUpdated) timestampMillis else prev.casePercentageAt,
+                        caseChargingAt = if (merged.caseChargingUpdated) timestampMillis else prev.caseChargingAt,
+                        casePresenceAt = if (merged.casePresenceUpdated) timestampMillis else prev.casePresenceAt
                     )
                 }
             } finally {
@@ -602,6 +830,92 @@ class BatteryRepository internal constructor(
                 caseSummary = packet.chargingCase?.toLogSummary() ?: "unchanged(${packet.caseStatus.name})",
                 updatedAtMs = timestampMillis
             )
+        }
+        return committed
+    }
+
+    /**
+     * Merges an optional Classic Bluetooth HFP snapshot into the persisted unified state ONLY
+     * when the snapshot belongs to the currently configured headset MAC and yields a valid
+     * state improvement according to [HybridBatteryMerger] priority rules.
+     */
+    suspend fun mergeHfpTelemetry(
+        snapshot: HfpTelemetrySnapshot,
+        timestampMillis: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!snapshot.hasAnyBatteryReading || snapshot.isTargetConnected == false) return false
+        val snapMac = snapshot.targetMacAddress.trim().uppercase()
+        if (!NoiseBleDecoder.isValidMacAddress(snapMac)) return false
+
+        var committed = false
+        var mergedResult: HybridBatteryMerger.MergedDeviceSnapshot? = null
+
+        commitMutex.withLock {
+            commitInProgress.value = true
+            try {
+                store.update { current ->
+                    val configuredMac = current.targetMacAddress.trim().uppercase()
+                    if (!NoiseBleDecoder.isValidMacAddress(configuredMac) ||
+                        !snapMac.equals(configuredMac, ignoreCase = true)
+                    ) {
+                        return@update current
+                    }
+
+                    val merged = HybridBatteryMerger.mergeHfpSnapshot(
+                        currentLeft = current.rawLeft,
+                        currentRight = current.rawRight,
+                        currentCase = current.chargingCase,
+                        snapshot = snapshot
+                    )
+                    if (!merged.anyChanged) return@update current
+                    mergedResult = merged
+
+                    val updatedHistory = if (merged.casePercentageUpdated && merged.chargingCase.percentage != null) {
+                        val casePct = merged.chargingCase.percentage
+                        val existing = current.caseHistory.toMutableList()
+                        val lastPoint = existing.lastOrNull()
+                        val shouldRecord = lastPoint == null ||
+                            lastPoint.percentage != casePct ||
+                            (timestampMillis - lastPoint.timestampMillis) >= HISTORY_MIN_INTERVAL_MS
+                        if (shouldRecord) {
+                            existing.add(BatteryHistoryPoint(timestampMillis, casePct))
+                            existing.takeLast(MAX_HISTORY_POINTS)
+                        } else {
+                            existing
+                        }
+                    } else {
+                        current.caseHistory
+                    }
+
+                    committed = true
+                    current.copy(
+                        rawLeft = merged.rawLeft,
+                        rawRight = merged.rawRight,
+                        chargingCase = merged.chargingCase,
+                        lastSyncedAt = maxOf(current.lastSyncedAt, timestampMillis),
+                        caseHistory = updatedHistory
+                    )
+                }
+
+                val merged = mergedResult
+                if (committed && merged != null) {
+                    val prev = _liveSessionMarkers.value
+                    _liveSessionMarkers.value = prev.copy(
+                        overallSyncedAt = maxOf(prev.overallSyncedAt, timestampMillis),
+                        rawLeftPercentageAt = if (merged.leftPercentageUpdated) timestampMillis else prev.rawLeftPercentageAt,
+                        rawLeftChargingAt = if (merged.leftChargingUpdated) timestampMillis else prev.rawLeftChargingAt,
+                        rawLeftPresenceAt = if (merged.leftPresenceUpdated) timestampMillis else prev.rawLeftPresenceAt,
+                        rawRightPercentageAt = if (merged.rightPercentageUpdated) timestampMillis else prev.rawRightPercentageAt,
+                        rawRightChargingAt = if (merged.rightChargingUpdated) timestampMillis else prev.rawRightChargingAt,
+                        rawRightPresenceAt = if (merged.rightPresenceUpdated) timestampMillis else prev.rawRightPresenceAt,
+                        casePercentageAt = if (merged.casePercentageUpdated) timestampMillis else prev.casePercentageAt,
+                        caseChargingAt = if (merged.caseChargingUpdated) timestampMillis else prev.caseChargingAt,
+                        casePresenceAt = if (merged.casePresenceUpdated) timestampMillis else prev.casePresenceAt
+                    )
+                }
+            } finally {
+                commitInProgress.value = false
+            }
         }
         return committed
     }
@@ -652,8 +966,6 @@ class BatteryRepository internal constructor(
      * Atomically persists a validated device MAC address selected during discovery and marks
      * onboarding as completed. If switching to a different MAC address than the last detected
      * device, clears stale telemetry so readings from another device are never carried over.
-     *
-     * @return true only when the MAC is valid and DataStore persistence completes without error.
      */
     suspend fun completeOnboardingWithDevice(
         macAddress: String,
@@ -677,15 +989,9 @@ class BatteryRepository internal constructor(
                             onboardingCompleted = true,
                             targetMacAddress = normalized,
                             deviceName = resolvedName,
-                            rawLeftPercent = null,
-                            rawLeftChargingState = ChargingState.UNKNOWN,
-                            rawLeftUpdatedAt = 0L,
-                            rawRightPercent = null,
-                            rawRightChargingState = ChargingState.UNKNOWN,
-                            rawRightUpdatedAt = 0L,
-                            casePercent = null,
-                            caseChargingState = ChargingState.UNKNOWN,
-                            caseUpdatedAt = 0L,
+                            rawLeft = ComponentBatteryState(),
+                            rawRight = ComponentBatteryState(),
+                            chargingCase = ComponentBatteryState(),
                             lastSyncedAt = 0L,
                             detectedMacAddress = "",
                             identityMatchType = "",
@@ -738,15 +1044,9 @@ class BatteryRepository internal constructor(
                         clearedOldData = true
                         current.copy(
                             targetMacAddress = normalized,
-                            rawLeftPercent = null,
-                            rawLeftChargingState = ChargingState.UNKNOWN,
-                            rawLeftUpdatedAt = 0L,
-                            rawRightPercent = null,
-                            rawRightChargingState = ChargingState.UNKNOWN,
-                            rawRightUpdatedAt = 0L,
-                            casePercent = null,
-                            caseChargingState = ChargingState.UNKNOWN,
-                            caseUpdatedAt = 0L,
+                            rawLeft = ComponentBatteryState(),
+                            rawRight = ComponentBatteryState(),
+                            chargingCase = ComponentBatteryState(),
                             lastSyncedAt = 0L,
                             detectedMacAddress = "",
                             identityMatchType = "",
@@ -808,15 +1108,9 @@ class BatteryRepository internal constructor(
             try {
                 store.update { current ->
                     current.copy(
-                        rawLeftPercent = null,
-                        rawLeftChargingState = ChargingState.UNKNOWN,
-                        rawLeftUpdatedAt = 0L,
-                        rawRightPercent = null,
-                        rawRightChargingState = ChargingState.UNKNOWN,
-                        rawRightUpdatedAt = 0L,
-                        casePercent = null,
-                        caseChargingState = ChargingState.UNKNOWN,
-                        caseUpdatedAt = 0L,
+                        rawLeft = ComponentBatteryState(),
+                        rawRight = ComponentBatteryState(),
+                        chargingCase = ComponentBatteryState(),
                         lastSyncedAt = 0L,
                         detectedMacAddress = "",
                         identityMatchType = "",

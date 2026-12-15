@@ -42,6 +42,7 @@ import com.example.R
 import com.example.ble.NoiseBleDecoder
 import com.example.ble.NoiseBleScannerManager
 import com.example.data.BatteryRepository
+import com.example.data.ComponentPresence
 import com.example.data.PersistedBudsState
 import com.example.data.ReadingFreshness
 import com.example.data.RefreshOutcomeStatus
@@ -142,6 +143,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
                     label = "L",
                     percent = state.leftPercent,
                     chargingState = state.leftChargingState,
+                    presence = state.leftPresence,
                     modifier = GlanceModifier.defaultWeight()
                 )
                 Spacer(modifier = GlanceModifier.width(4.dp))
@@ -149,6 +151,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
                     label = "R",
                     percent = state.rightPercent,
                     chargingState = state.rightChargingState,
+                    presence = state.rightPresence,
                     modifier = GlanceModifier.defaultWeight()
                 )
                 Spacer(modifier = GlanceModifier.width(4.dp))
@@ -156,6 +159,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
                     label = "C",
                     percent = state.casePercent,
                     chargingState = state.caseChargingState,
+                    presence = state.casePresence,
                     modifier = GlanceModifier.defaultWeight()
                 )
             }
@@ -205,6 +209,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
                     label = "LEFT",
                     percent = state.leftPercent,
                     chargingState = state.leftChargingState,
+                    presence = state.leftPresence,
                     modifier = GlanceModifier.defaultWeight()
                 )
                 Spacer(modifier = GlanceModifier.width(6.dp))
@@ -212,6 +217,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
                     label = "RIGHT",
                     percent = state.rightPercent,
                     chargingState = state.rightChargingState,
+                    presence = state.rightPresence,
                     modifier = GlanceModifier.defaultWeight()
                 )
                 Spacer(modifier = GlanceModifier.width(6.dp))
@@ -219,6 +225,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
                     label = "CASE",
                     percent = state.casePercent,
                     chargingState = state.caseChargingState,
+                    presence = state.casePresence,
                     modifier = GlanceModifier.defaultWeight()
                 )
             }
@@ -230,6 +237,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
         label: String,
         percent: Int?,
         chargingState: NoiseBleDecoder.ChargingState,
+        presence: ComponentPresence,
         modifier: GlanceModifier
     ) {
         Column(
@@ -248,9 +256,9 @@ class BudsBatteryWidget : GlanceAppWidget() {
                 )
             )
             Text(
-                text = formatPercent(percent, chargingState),
+                text = formatPercent(percent, chargingState, presence),
                 style = TextStyle(
-                    color = if (percent != null) WidgetColors.OnSurface else WidgetColors.Muted,
+                    color = if (percent != null && presence != ComponentPresence.ABSENT) WidgetColors.OnSurface else WidgetColors.Muted,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold
                 )
@@ -263,6 +271,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
         label: String,
         percent: Int?,
         chargingState: NoiseBleDecoder.ChargingState,
+        presence: ComponentPresence,
         modifier: GlanceModifier
     ) {
         Row(
@@ -282,9 +291,9 @@ class BudsBatteryWidget : GlanceAppWidget() {
                     )
                 )
                 Text(
-                    text = formatPercent(percent, chargingState),
+                    text = formatPercent(percent, chargingState, presence),
                     style = TextStyle(
-                        color = if (percent != null) WidgetColors.OnSurface else WidgetColors.Muted,
+                        color = if (percent != null && presence != ComponentPresence.ABSENT) WidgetColors.OnSurface else WidgetColors.Muted,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold
                     )
@@ -318,10 +327,16 @@ class BudsBatteryWidget : GlanceAppWidget() {
 
         internal fun formatPercent(
             percent: Int?,
-            chargingState: NoiseBleDecoder.ChargingState
+            chargingState: NoiseBleDecoder.ChargingState,
+            presence: ComponentPresence = ComponentPresence.UNKNOWN
         ): String {
-            val value = percent ?: return "--"
-            return if (chargingState == NoiseBleDecoder.ChargingState.CHARGING) "$value%+" else "$value%"
+            if (presence == ComponentPresence.ABSENT) return "--"
+            return when {
+                percent != null && chargingState == NoiseBleDecoder.ChargingState.CHARGING -> "$percent%+"
+                percent != null -> "$percent%"
+                chargingState == NoiseBleDecoder.ChargingState.CHARGING -> "--%+"
+                else -> "--"
+            }
         }
 
         internal fun formatWidgetStatus(

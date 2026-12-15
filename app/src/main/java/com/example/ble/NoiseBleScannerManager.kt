@@ -958,27 +958,29 @@ class NoiseBleScannerManager private constructor(context: Context) : DiscoverySc
         if (identityResult !is NoiseBleDecoder.IdentityValidationResult.Accepted) return
 
         scope.launch {
+            val currentHfp = runCatching {
+                ClassicHfpBatteryMonitor.getInstance(appContext).snapshot.value
+            }.getOrNull()
+
             val saved = repository.saveDecodedPacket(
                 packet = acceptedPacket,
                 macAddress = identityResult.normalizedMac,
                 deviceName = acceptedPacket.parsedDeviceName,
                 rssi = result.rssi,
                 timestampMillis = now,
-                identityMatch = identityResult
+                identityMatch = identityResult,
+                hfpSnapshot = currentHfp
             )
 
             diagnostics.recordRepositoryPersistence(
                 committed = saved,
                 detail = if (saved) {
-                    val leftSummary = acceptedPacket.left?.let {
-                        "${it.percentage}% (${it.chargingState.name})"
-                    } ?: "unchanged (${acceptedPacket.leftStatus.name})"
-                    val rightSummary = acceptedPacket.right?.let {
-                        "${it.percentage}% (${it.chargingState.name})"
-                    } ?: "unchanged (${acceptedPacket.rightStatus.name})"
-                    val caseSummary = acceptedPacket.chargingCase?.let {
-                        "${it.percentage}% (${it.chargingState.name})"
-                    } ?: "unchanged (${acceptedPacket.caseStatus.name})"
+                    val leftSummary = acceptedPacket.left?.toLogSummary()
+                        ?: "unchanged (${acceptedPacket.leftStatus.name})"
+                    val rightSummary = acceptedPacket.right?.toLogSummary()
+                        ?: "unchanged (${acceptedPacket.rightStatus.name})"
+                    val caseSummary = acceptedPacket.chargingCase?.toLogSummary()
+                        ?: "unchanged (${acceptedPacket.caseStatus.name})"
                     "Saved L=$leftSummary, R=$rightSummary, Case=$caseSummary (${identityResult.normalizedMac})"
                 } else {
                     "Repository rejected commit for ${identityResult.normalizedMac}"

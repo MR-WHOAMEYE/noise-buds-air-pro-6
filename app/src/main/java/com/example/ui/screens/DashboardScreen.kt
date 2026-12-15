@@ -65,7 +65,7 @@ import com.example.ui.components.ParallaxHardwareRender
 import com.example.ui.components.StatusPillBadge
 import com.example.ui.components.formatCompactSyncTime
 import com.example.ui.components.formatComponentStatusLabel
-import com.example.ui.components.formatFreshnessTimestamp
+import com.example.ui.components.formatComponentTimestamp
 import com.example.ui.theme.MonoSmallStyle
 import com.example.ui.theme.NoiseColors
 
@@ -297,12 +297,17 @@ fun DashboardScreen(
                     chargingText = chargingLabel,
                     notChargingText = notChargingLabel,
                     chargingUnknownText = chargingUnknownLabel,
-                    unavailableText = unavailableLabel
+                    unavailableText = unavailableLabel,
+                    presence = persisted.leftPresence
                 ),
-                lastUpdatedText = formatFreshnessTimestamp(
-                    timestampMillis = persisted.leftUpdatedAt,
+                lastUpdatedText = formatComponentTimestamp(
+                    percentageUpdatedAt = persisted.leftUpdatedAt,
+                    chargingUpdatedAt = persisted.leftChargingUpdatedAt,
                     nowMillis = uiState.nowMillis,
-                    freshness = uiState.leftFreshness
+                    percentageFreshness = uiState.leftFreshness,
+                    chargingFreshness = uiState.leftChargingFreshness,
+                    chargingState = persisted.leftChargingState,
+                    presence = persisted.leftPresence
                 ),
                 testTagName = "left_bud_card",
                 onClick = onOpenLeftBudDetail
@@ -322,12 +327,17 @@ fun DashboardScreen(
                     chargingText = chargingLabel,
                     notChargingText = notChargingLabel,
                     chargingUnknownText = chargingUnknownLabel,
-                    unavailableText = unavailableLabel
+                    unavailableText = unavailableLabel,
+                    presence = persisted.rightPresence
                 ),
-                lastUpdatedText = formatFreshnessTimestamp(
-                    timestampMillis = persisted.rightUpdatedAt,
+                lastUpdatedText = formatComponentTimestamp(
+                    percentageUpdatedAt = persisted.rightUpdatedAt,
+                    chargingUpdatedAt = persisted.rightChargingUpdatedAt,
                     nowMillis = uiState.nowMillis,
-                    freshness = uiState.rightFreshness
+                    percentageFreshness = uiState.rightFreshness,
+                    chargingFreshness = uiState.rightChargingFreshness,
+                    chargingState = persisted.rightChargingState,
+                    presence = persisted.rightPresence
                 ),
                 testTagName = "right_bud_card",
                 onClick = onOpenRightBudDetail
@@ -347,12 +357,17 @@ fun DashboardScreen(
                     chargingText = chargingLabel,
                     notChargingText = notChargingLabel,
                     chargingUnknownText = chargingUnknownLabel,
-                    unavailableText = unavailableLabel
+                    unavailableText = unavailableLabel,
+                    presence = persisted.casePresence
                 ),
-                lastUpdatedText = formatFreshnessTimestamp(
-                    timestampMillis = persisted.caseUpdatedAt,
+                lastUpdatedText = formatComponentTimestamp(
+                    percentageUpdatedAt = persisted.caseUpdatedAt,
+                    chargingUpdatedAt = persisted.caseChargingUpdatedAt,
                     nowMillis = uiState.nowMillis,
-                    freshness = uiState.caseFreshness
+                    percentageFreshness = uiState.caseFreshness,
+                    chargingFreshness = uiState.caseChargingFreshness,
+                    chargingState = persisted.caseChargingState,
+                    presence = persisted.casePresence
                 ),
                 testTagName = "charging_case_card",
                 onClick = onOpenCaseDetail

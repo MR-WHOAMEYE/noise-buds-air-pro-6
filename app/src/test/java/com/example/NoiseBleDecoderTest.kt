@@ -4,6 +4,9 @@ import com.example.ble.NoiseBleDecoder
 import com.example.ble.NoiseBleDecoder.ChargingState
 import com.example.ble.NoiseBleDecoder.ComponentType
 import com.example.ble.NoiseBleDecoder.DecodeStatus
+import com.example.data.BatterySource
+import com.example.data.ComponentBatteryState
+import com.example.data.ComponentPresence
 import com.example.data.PersistedBudsState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -23,105 +26,78 @@ class NoiseBleDecoderTest {
         const val CAPTURED_FLAG_00_SERVICE_HEX: String =
             "00 01 00 06 02 00 03 DF FF 11 3E 12 5C 14 58"
 
-        // Supplied live 15-byte capture: Left=0xFD (100% charging), Right=0x64 (100% not charging), Case=0x5B (91% unknown charging)
+        // Supplied live 15-byte capture:
+        // Left=0xFD (charging/seated status only, percentage=null),
+        // Right=0x64 (100%, not charging, present),
+        // Case=0x5B (91%, not charging, present)
         const val CAPTURED_CHARGING_SERVICE_HEX: String =
             "01 01 00 06 02 00 03 DF FF 11 FD 13 64 14 5B"
     }
 
     // -------------------------------------------------------------------------
-    // A. Earbud battery decoder tests
+    // A. Verified component battery byte decoder tests
     // -------------------------------------------------------------------------
 
     @Test
-    fun decodeEarbudBatteryByte_decodesDirectNonChargingRange0x00To0x64() {
-        val zero = NoiseBleDecoder.decodeEarbudBatteryByte(0x00)
+    fun decodeComponentBatteryByte_decodesDirectNonChargingRange0x00To0x64() {
+        val zero = NoiseBleDecoder.decodeComponentBatteryByte(0x00)
         assertEquals(0, zero.percentage)
         assertEquals(ChargingState.NOT_CHARGING, zero.chargingState)
+        assertEquals(ComponentPresence.PRESENT, zero.presence)
         assertEquals(DecodeStatus.VALID_READING, zero.status)
 
-        val mid = NoiseBleDecoder.decodeEarbudBatteryByte(0x33)
+        val mid = NoiseBleDecoder.decodeComponentBatteryByte(0x33)
         assertEquals(51, mid.percentage)
         assertEquals(ChargingState.NOT_CHARGING, mid.chargingState)
+        assertEquals(ComponentPresence.PRESENT, mid.presence)
         assertEquals(DecodeStatus.VALID_READING, mid.status)
 
-        val full = NoiseBleDecoder.decodeEarbudBatteryByte(0x64)
+        val full = NoiseBleDecoder.decodeComponentBatteryByte(0x64)
         assertEquals(100, full.percentage)
         assertEquals(ChargingState.NOT_CHARGING, full.chargingState)
+        assertEquals(ComponentPresence.PRESENT, full.presence)
         assertEquals(DecodeStatus.VALID_READING, full.status)
     }
 
     @Test
-    fun decodeEarbudBatteryByte_decodesObservedChargingRange0x70To0x76() {
-        val expectedMap = mapOf(
-            0x70 to 94,
-            0x71 to 95,
-            0x72 to 96,
-            0x73 to 97,
-            0x74 to 98,
-            0x75 to 99,
-            0x76 to 100
-        )
-
-        expectedMap.forEach { (raw, expectedPct) ->
-            val decoded = NoiseBleDecoder.decodeEarbudBatteryByte(raw)
-            assertEquals("Raw 0x%02X percentage".format(raw), expectedPct, decoded.percentage)
+    fun decodeComponentBatteryByte_decodes0x70To0x7FAnd0xFDAsChargingStatusOnlyWithoutFabricatingPercentage() {
+        val chargingBytes = (0x70..0x7F).toList() + listOf(0xFD)
+        chargingBytes.forEach { raw ->
+            val decoded = NoiseBleDecoder.decodeComponentBatteryByte(raw)
+            assertNull("Raw 0x%02X must not fabricate a percentage".format(raw), decoded.percentage)
             assertEquals("Raw 0x%02X charging".format(raw), ChargingState.CHARGING, decoded.chargingState)
-            assertEquals("Raw 0x%02X status".format(raw), DecodeStatus.VALID_READING, decoded.status)
+            assertEquals("Raw 0x%02X presence".format(raw), ComponentPresence.PRESENT, decoded.presence)
+            assertEquals("Raw 0x%02X status".format(raw), DecodeStatus.CHARGING_STATUS_ONLY, decoded.status)
         }
     }
 
     @Test
-    fun decodeEarbudBatteryByte_decodes0xFDAsFullCharging() {
-        val fullCharging = NoiseBleDecoder.decodeEarbudBatteryByte(0xFD)
-        assertEquals(100, fullCharging.percentage)
-        assertEquals(ChargingState.CHARGING, fullCharging.chargingState)
-        assertEquals(DecodeStatus.VALID_READING, fullCharging.status)
+    fun decodeComponentBatteryByte_decodes0xFFAsAbsentComponent() {
+        val absent = NoiseBleDecoder.decodeComponentBatteryByte(0xFF)
+        assertNull(absent.percentage)
+        assertEquals(ChargingState.NOT_CHARGING, absent.chargingState)
+        assertEquals(ComponentPresence.ABSENT, absent.presence)
+        assertEquals(DecodeStatus.ABSENT_COMPONENT, absent.status)
     }
 
     @Test
-    fun decodeEarbudBatteryByte_treats0x77To0x7FAnd0xFFAndUnverifiedBytesAsUnknown() {
-        // Must NEVER apply 0x70-0x76 formula to 0x77-0x7F or clamp 0xFF to 100%
-        val unverifiedBytes = listOf(0x65, 0x6F, 0x77, 0x78, 0x7F, 0xA4, 0xFC, 0xFE, 0xFF)
+    fun decodeComponentBatteryByte_treatsOtherUnrecognizedBytesAsUnknown() {
+        val unverifiedBytes = listOf(0x65, 0x6F, 0x80, 0x88, 0xA4, 0xFC, 0xFE)
         unverifiedBytes.forEach { raw ->
-            val decoded = NoiseBleDecoder.decodeEarbudBatteryByte(raw)
+            val decoded = NoiseBleDecoder.decodeComponentBatteryByte(raw)
             assertNull("Raw 0x%02X must not produce a percentage".format(raw), decoded.percentage)
             assertEquals("Raw 0x%02X charging state".format(raw), ChargingState.UNKNOWN, decoded.chargingState)
+            assertEquals("Raw 0x%02X presence".format(raw), ComponentPresence.UNKNOWN, decoded.presence)
             assertEquals("Raw 0x%02X status".format(raw), DecodeStatus.UNKNOWN_VALUE, decoded.status)
         }
     }
 
     // -------------------------------------------------------------------------
-    // B. Charging-case battery decoder tests
+    // B. Packet decoder tests
     // -------------------------------------------------------------------------
 
     @Test
-    fun decodeCaseBatteryByte_acceptsOnly0x00To0x64WithUnknownChargingState() {
-        listOf(0x00 to 0, 0x33 to 51, 0x5B to 91, 0x64 to 100).forEach { (raw, expectedPct) ->
-            val decoded = NoiseBleDecoder.decodeCaseBatteryByte(raw)
-            assertEquals("Case 0x%02X percentage".format(raw), expectedPct, decoded.percentage)
-            assertEquals("Case 0x%02X charging must remain UNKNOWN".format(raw), ChargingState.UNKNOWN, decoded.chargingState)
-            assertEquals("Case 0x%02X status".format(raw), DecodeStatus.VALID_READING, decoded.status)
-        }
-    }
-
-    @Test
-    fun decodeCaseBatteryByte_rejectsEarbudChargingBytesAndOutOfRangeAsUnknown() {
-        // Earbud charging encodings (0x70..0x76, 0xFD) and 0xFF MUST NEVER decode as valid case percentages
-        val rejectedCaseBytes = listOf(0x65, 0x70, 0x71, 0x76, 0x77, 0xFD, 0xFE, 0xFF)
-        rejectedCaseBytes.forEach { raw ->
-            val decoded = NoiseBleDecoder.decodeCaseBatteryByte(raw)
-            assertNull("Case 0x%02X must return null percentage".format(raw), decoded.percentage)
-            assertEquals("Case 0x%02X charging state".format(raw), ChargingState.UNKNOWN, decoded.chargingState)
-            assertEquals("Case 0x%02X status".format(raw), DecodeStatus.UNKNOWN_VALUE, decoded.status)
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // C. Packet decoder tests
-    // -------------------------------------------------------------------------
-
-    @Test
-    fun decodeServiceData_suppliedPacketDecodesLeft100ChargingRight100NotChargingCase91Unknown() {
+    fun decodeServiceData_suppliedPacketDecodesLeftChargingOnlyRight100NotChargingCase91NotCharging() {
         val payload = NoiseBleDecoder.hexStringToByteArray(CAPTURED_CHARGING_SERVICE_HEX)
         val result = NoiseBleDecoder.decodeServiceDataWithResult(
             serviceData = payload,
@@ -132,31 +108,34 @@ class NoiseBleDecoderTest {
         val packet = (result as NoiseBleDecoder.DecodeResult.Accepted).packet
 
         assertEquals(0x01, packet.headerFlagByte)
-        assertEquals(DecodeStatus.VALID_READING, packet.leftStatus)
+        assertEquals(DecodeStatus.CHARGING_STATUS_ONLY, packet.leftStatus)
         assertEquals(DecodeStatus.VALID_READING, packet.rightStatus)
         assertEquals(DecodeStatus.VALID_READING, packet.caseStatus)
 
-        // Left: 0x11 0xFD -> 100%, Charging
+        // Left: 0x11 0xFD -> charging status only (percentage=null, charging=true, PRESENT)
         val left = packet.left
         assertNotNull(left)
-        assertEquals(100, left?.percentage)
+        assertNull(left?.percentage)
         assertEquals(ChargingState.CHARGING, left?.chargingState)
+        assertEquals(ComponentPresence.PRESENT, left?.presence)
         assertTrue(left?.isCharging == true)
         assertEquals(0x11, left?.rawTag)
 
-        // Right: 0x13 0x64 -> 100%, Not Charging
+        // Right: 0x13 0x64 -> 100%, Not Charging, PRESENT
         val right = packet.right
         assertNotNull(right)
         assertEquals(100, right?.percentage)
         assertEquals(ChargingState.NOT_CHARGING, right?.chargingState)
+        assertEquals(ComponentPresence.PRESENT, right?.presence)
         assertFalse(right?.isCharging == true)
         assertEquals(0x13, right?.rawTag)
 
-        // Case: 0x14 0x5B -> 91%, Charging state unknown
+        // Case: 0x14 0x5B -> 91%, Not Charging, PRESENT
         val chargingCase = packet.chargingCase
         assertNotNull(chargingCase)
         assertEquals(91, chargingCase?.percentage)
-        assertEquals(ChargingState.UNKNOWN, chargingCase?.chargingState)
+        assertEquals(ChargingState.NOT_CHARGING, chargingCase?.chargingState)
+        assertEquals(ComponentPresence.PRESENT, chargingCase?.presence)
         assertFalse(chargingCase?.isCharging == true)
         assertEquals(0x14, chargingCase?.rawTag)
 
@@ -168,7 +147,7 @@ class NoiseBleDecoderTest {
     }
 
     @Test
-    fun decodeCapturedRawAdvertisementFrame_parsesExactBatteryValuesAndUnknownCaseCharging() {
+    fun decodeCapturedRawAdvertisementFrame_parsesExactBatteryValues() {
         val raw = NoiseBleDecoder.hexStringToByteArray(CAPTURED_RAW_ADV_HEX)
         val result = NoiseBleDecoder.decodeRawAdvertisementWithResult(raw)
 
@@ -181,14 +160,17 @@ class NoiseBleDecoderTest {
         // 0x11 -> 0x33 = 51%, not charging
         assertEquals(51, decoded.left?.percentage)
         assertEquals(ChargingState.NOT_CHARGING, decoded.left?.chargingState)
+        assertEquals(ComponentPresence.PRESENT, decoded.left?.presence)
 
         // 0x13 -> 0x56 = 86%, not charging
         assertEquals(86, decoded.right?.percentage)
         assertEquals(ChargingState.NOT_CHARGING, decoded.right?.chargingState)
+        assertEquals(ComponentPresence.PRESENT, decoded.right?.presence)
 
-        // 0x14 -> 0x2B = 43%, charging state unknown
+        // 0x14 -> 0x2B = 43%, not charging
         assertEquals(43, decoded.chargingCase?.percentage)
-        assertEquals(ChargingState.UNKNOWN, decoded.chargingCase?.chargingState)
+        assertEquals(ChargingState.NOT_CHARGING, decoded.chargingCase?.chargingState)
+        assertEquals(ComponentPresence.PRESENT, decoded.chargingCase?.presence)
     }
 
     @Test
@@ -214,72 +196,71 @@ class NoiseBleDecoderTest {
         assertEquals(92, accepted.packet.right?.percentage)
         assertEquals(ChargingState.NOT_CHARGING, accepted.packet.right?.chargingState)
 
-        // 0x14 -> 0x58 = 88%, charging state unknown
+        // 0x14 -> 0x58 = 88%, not charging
         assertEquals(88, accepted.packet.chargingCase?.percentage)
-        assertEquals(ChargingState.UNKNOWN, accepted.packet.chargingCase?.chargingState)
+        assertEquals(ChargingState.NOT_CHARGING, accepted.packet.chargingCase?.chargingState)
     }
 
     @Test
-    fun decodeServiceData_supportsBothRightTags0x12And0x13WithObservedChargingRange() {
-        // 0x11=0x70 (94% charging), 0x12=0x76 (100% charging), 0x14=0x5B (91% unknown)
+    fun decodeServiceData_supportsBothRightTags0x12And0x13WithChargingStatusAndAbsentSentinel() {
+        // 0x11=0x70 (charging only), 0x12=0x76 (charging only), 0x14=0x5B (91%)
         val payload0x12 = NoiseBleDecoder.hexStringToByteArray(
             "01 01 00 06 02 00 03 DF FF 11 70 12 76 14 5B"
         )
         val decoded0x12 = NoiseBleDecoder.decodeServiceData(payload0x12)
         assertNotNull(decoded0x12)
-        assertEquals(94, decoded0x12!!.left?.percentage)
+        assertNull(decoded0x12!!.left?.percentage)
         assertEquals(ChargingState.CHARGING, decoded0x12.left?.chargingState)
-        assertEquals(100, decoded0x12.right?.percentage)
+        assertEquals(DecodeStatus.CHARGING_STATUS_ONLY, decoded0x12.leftStatus)
+        assertNull(decoded0x12.right?.percentage)
         assertEquals(ChargingState.CHARGING, decoded0x12.right?.chargingState)
+        assertEquals(DecodeStatus.CHARGING_STATUS_ONLY, decoded0x12.rightStatus)
         assertEquals(91, decoded0x12.chargingCase?.percentage)
-        assertEquals(ChargingState.UNKNOWN, decoded0x12.chargingCase?.chargingState)
+        assertEquals(ChargingState.NOT_CHARGING, decoded0x12.chargingCase?.chargingState)
 
-        // 0x11=0x73 (97% charging), 0x13=0x75 (99% charging), 0x14=0xFF (unknown)
+        // 0x11=0x73 (charging only), 0x13=0x7F (charging only), 0x14=0xFF (ABSENT)
         val payload0x13 = NoiseBleDecoder.hexStringToByteArray(
-            "00 01 00 06 02 00 03 DF FF 11 73 13 75 14 FF"
+            "00 01 00 06 02 00 03 DF FF 11 73 13 7F 14 FF"
         )
         val decoded0x13 = NoiseBleDecoder.decodeServiceData(payload0x13)
         assertNotNull(decoded0x13)
-        assertEquals(97, decoded0x13!!.left?.percentage)
-        assertEquals(ChargingState.CHARGING, decoded0x13.left?.chargingState)
-        assertEquals(99, decoded0x13.right?.percentage)
-        assertEquals(ChargingState.CHARGING, decoded0x13.right?.chargingState)
-        assertNull(decoded0x13.chargingCase)
-        assertEquals(DecodeStatus.UNKNOWN_VALUE, decoded0x13.caseStatus)
-        assertEquals(1, decoded0x13.unknownTlvEntries.size)
-        assertEquals(0x14, decoded0x13.unknownTlvEntries.first().tag)
-        assertEquals(0xFF, decoded0x13.unknownTlvEntries.first().rawValue)
+        assertEquals(DecodeStatus.CHARGING_STATUS_ONLY, decoded0x13!!.leftStatus)
+        assertEquals(DecodeStatus.CHARGING_STATUS_ONLY, decoded0x13.rightStatus)
+        assertEquals(DecodeStatus.ABSENT_COMPONENT, decoded0x13.caseStatus)
+        assertNull(decoded0x13.chargingCase?.percentage)
+        assertEquals(ComponentPresence.ABSENT, decoded0x13.chargingCase?.presence)
+        assertEquals(ChargingState.NOT_CHARGING, decoded0x13.chargingCase?.chargingState)
     }
 
     @Test
-    fun decodeServiceData_handlesUnknownComponentAndInvalidCaseValuesWithoutCorruptingValidReadings() {
-        // Left=0x77 (unknown), Right=0x71 (95% charging), Case=0x70 (invalid for case -> unknown)
+    fun decodeServiceData_handlesUnknownBytesWithoutCorruptingValidReadings() {
+        // Left=0x88 (unknown), Right=0x71 (charging status only), Case=0xFE (unknown)
         val payload = NoiseBleDecoder.hexStringToByteArray(
-            "01 01 00 06 02 00 03 DF FF 11 77 13 71 14 70"
+            "01 01 00 06 02 00 03 DF FF 11 88 13 71 14 FE"
         )
         val decoded = NoiseBleDecoder.decodeServiceData(payload)
         assertNotNull(decoded)
         decoded!!
 
-        assertNull(decoded.left)
         assertEquals(DecodeStatus.UNKNOWN_VALUE, decoded.leftStatus)
+        assertNull(decoded.left?.percentage)
 
-        assertEquals(95, decoded.right?.percentage)
+        assertEquals(DecodeStatus.CHARGING_STATUS_ONLY, decoded.rightStatus)
+        assertNull(decoded.right?.percentage)
         assertEquals(ChargingState.CHARGING, decoded.right?.chargingState)
-        assertEquals(DecodeStatus.VALID_READING, decoded.rightStatus)
 
-        assertNull(decoded.chargingCase)
         assertEquals(DecodeStatus.UNKNOWN_VALUE, decoded.caseStatus)
+        assertNull(decoded.chargingCase?.percentage)
 
         assertEquals(2, decoded.unknownTlvEntries.size)
-        assertTrue(decoded.unknownTlvEntries.any { it.tag == 0x11 && it.rawValue == 0x77 })
-        assertTrue(decoded.unknownTlvEntries.any { it.tag == 0x14 && it.rawValue == 0x70 })
+        assertTrue(decoded.unknownTlvEntries.any { it.tag == 0x11 && it.rawValue == 0x88 })
+        assertTrue(decoded.unknownTlvEntries.any { it.tag == 0x14 && it.rawValue == 0xFE })
     }
 
     @Test
-    fun decodeServiceData_rejectsAllUnknownOrInvalidTlvPacketsWhileExposingDiagnosticsEntries() {
+    fun decodeServiceData_rejectsAllUnknownTlvPacketsWhileExposingDiagnosticsEntries() {
         val allUnknown = NoiseBleDecoder.hexStringToByteArray(
-            "01 01 00 06 02 00 03 DF FF 11 FF 13 77 14 FD"
+            "01 01 00 06 02 00 03 DF FF 11 88 13 99 14 FE"
         )
         val unknownResult = NoiseBleDecoder.decodeServiceDataWithResult(allUnknown)
         assertTrue(unknownResult is NoiseBleDecoder.DecodeResult.Rejected)
@@ -290,7 +271,7 @@ class NoiseBleDecoderTest {
     }
 
     @Test
-    fun decodeServiceData_partialTlvMarksMissingComponentsAbsentAndNeverZero() {
+    fun decodeServiceData_partialTlvMarksOmittedComponentsAbsentAndNeverZero() {
         // Only Left earbud (0x11 = 0x40 = 64%) present; Right and Case omitted
         val partialPayload = NoiseBleDecoder.hexStringToByteArray(
             "01 01 00 06 02 00 03 DF FF 11 40"
@@ -312,20 +293,19 @@ class NoiseBleDecoderTest {
 
     @Test
     fun decodeServiceData_handlesUnknownTagsAndDuplicateTagPriority() {
-        // Duplicate 0x11 (valid 0x50 followed by unknown 0xFF) plus unknown tag 0x15=0x22
+        // Duplicate 0x11 (valid 0x50 followed by unknown 0xFE) plus unknown tag 0x15=0x22
         val payload = NoiseBleDecoder.hexStringToByteArray(
-            "01 01 00 06 02 00 03 DF FF 11 50 11 FF 15 22"
+            "01 01 00 06 02 00 03 DF FF 11 50 11 FE 15 22"
         )
         val decoded = NoiseBleDecoder.decodeServiceData(payload)
         assertNotNull(decoded)
         decoded!!
 
-        // Valid 0x50 (80%) must NOT be clobbered by subsequent 0xFF
+        // Valid 0x50 (80%) must NOT be clobbered by subsequent 0xFE
         assertEquals(80, decoded.left?.percentage)
         assertEquals(DecodeStatus.VALID_READING, decoded.leftStatus)
-        // Unknown tag 0x15 and unknown byte 0xFF are surfaced in unknownTlvEntries
         assertTrue(decoded.unknownTlvEntries.any { it.tag == 0x15 && it.rawValue == 0x22 })
-        assertTrue(decoded.unknownTlvEntries.any { it.tag == 0x11 && it.rawValue == 0xFF })
+        assertTrue(decoded.unknownTlvEntries.any { it.tag == 0x11 && it.rawValue == 0xFE })
     }
 
     @Test
@@ -356,18 +336,15 @@ class NoiseBleDecoderTest {
         assertFalse(sig8Check.isValid)
         assertTrue(sig8Check.reason.contains("byte 8", ignoreCase = true))
 
-        // Too short (< 9 header bytes)
         val tooShort = NoiseBleDecoder.hexStringToByteArray("01 01 00 06 02")
         val shortResult = NoiseBleDecoder.decodeServiceDataWithResult(tooShort)
         assertTrue(shortResult is NoiseBleDecoder.DecodeResult.Rejected)
         assertTrue((shortResult as NoiseBleDecoder.DecodeResult.Rejected).reason.contains("short", ignoreCase = true))
 
-        // Header only (9 bytes, 0 TLV bytes) -> rejected
         val headerOnly = NoiseBleDecoder.hexStringToByteArray("01 01 00 06 02 00 03 DF FF")
         val headerOnlyResult = NoiseBleDecoder.decodeServiceDataWithResult(headerOnly)
         assertTrue(headerOnlyResult is NoiseBleDecoder.DecodeResult.Rejected)
 
-        // Header + 1 truncated TLV byte (10 bytes total) -> rejected
         val truncatedTlv = NoiseBleDecoder.hexStringToByteArray("01 01 00 06 02 00 03 DF FF 11")
         val truncatedResult = NoiseBleDecoder.decodeServiceDataWithResult(truncatedTlv)
         assertTrue(truncatedResult is NoiseBleDecoder.DecodeResult.Rejected)
@@ -427,12 +404,27 @@ class NoiseBleDecoderTest {
     @Test
     fun persistedState_swapLeftRightInvertsEffectiveChannelsOnlyAndFormatsSummary() {
         val state = PersistedBudsState(
-            rawLeftPercent = 100,
-            rawLeftChargingState = ChargingState.CHARGING,
-            rawRightPercent = 86,
-            rawRightChargingState = ChargingState.NOT_CHARGING,
-            casePercent = 91,
-            caseChargingState = ChargingState.UNKNOWN,
+            rawLeft = ComponentBatteryState(
+                percentage = 92,
+                charging = true,
+                presence = ComponentPresence.PRESENT,
+                percentageSource = BatterySource.BLE,
+                chargingSource = BatterySource.BLE
+            ),
+            rawRight = ComponentBatteryState(
+                percentage = 86,
+                charging = false,
+                presence = ComponentPresence.PRESENT,
+                percentageSource = BatterySource.BLE,
+                chargingSource = BatterySource.BLE
+            ),
+            chargingCase = ComponentBatteryState(
+                percentage = 91,
+                charging = false,
+                presence = ComponentPresence.PRESENT,
+                percentageSource = BatterySource.BLE,
+                chargingSource = BatterySource.BLE
+            ),
             swapLeftRight = true
         )
 
@@ -440,14 +432,14 @@ class NoiseBleDecoderTest {
         assertEquals(ChargingState.NOT_CHARGING, state.leftChargingState)
         assertFalse(state.leftCharging)
 
-        assertEquals(100, state.rightPercent)
+        assertEquals(92, state.rightPercent)
         assertEquals(ChargingState.CHARGING, state.rightChargingState)
         assertTrue(state.rightCharging)
 
         assertEquals(91, state.casePercent)
-        assertEquals(ChargingState.UNKNOWN, state.caseChargingState)
+        assertEquals(ChargingState.NOT_CHARGING, state.caseChargingState)
         assertFalse(state.caseCharging)
-        assertEquals("L: 86% | R: 100%+ | Case: 91%", state.formatNotificationSummary())
+        assertEquals("L: 86% | R: 92%+ | Case: 91%", state.formatNotificationSummary())
     }
 
     @Test

@@ -1,9 +1,11 @@
 package com.example.ble
 
+import com.example.data.ComponentPresence
+
 /**
  * Pure-Kotlin, unit-testable BLE protocol decoder for Noise Air Buds Pro 6 (Service UUID 0x4351).
  *
- * Observed Protocol Specification (based on real device captures):
+ * Verified Protocol Specification (based on real device captures):
  * - 16-bit Service Data UUID: 0x4351 (00004351-0000-1000-8000-00805F9B34FB)
  * - 15-byte Service Data payload:
  *   - Byte 0     : Confirmed header flag byte (0x00 or 0x01). Does not independently prove lid state.
@@ -13,17 +15,18 @@ package com.example.ble
  *     - 0x12 or 0x13  -> Right Earbud
  *     - 0x14          -> Charging Case
  *
- * Earbud battery decoding (isolated to tags 0x11, 0x12, 0x13):
- *   - 0x00..0x64 (0..100)   -> Direct percentage, NOT_CHARGING (VALID_READING)
- *   - 0x70..0x76 (112..118) -> percentage = 94 + (raw - 0x70), CHARGING (VALID_READING)
- *   - 0xFD (253)            -> percentage = 100, CHARGING (VALID_READING)
- *   - 0xFF (255)            -> percentage = null, UNKNOWN charging (UNKNOWN_VALUE)
- *   - All other values      -> percentage = null, UNKNOWN charging (UNKNOWN_VALUE)
+ * Verified per-component battery byte decoding rules (applied independently to 0x11, 0x12/0x13, 0x14):
+ *   - 0x00..0x64 (0..100)   -> Direct numeric percentage, charging = false (NOT_CHARGING), PRESENT
+ *   - 0x70..0x7F (112..127) -> Charging/seated status only: percentage = null (preserve previous),
+ *                              charging = true (CHARGING), PRESENT
+ *   - 0xFD (253)            -> Charging/seated status only: percentage = null (preserve previous),
+ *                              charging = true (CHARGING), PRESENT (never interpreted as 100%)
+ *   - 0xFF (255)            -> Component absent/disconnected: percentage = null, charging = false,
+ *                              ABSENT
+ *   - All other bytes       -> Unknown value: percentage = null, charging = UNKNOWN (unchanged),
+ *                              presence = UNKNOWN (unchanged)
  *
- * Charging-case battery decoding (isolated to tag 0x14):
- *   - 0x00..0x64 (0..100)   -> Direct percentage, UNKNOWN charging (VALID_READING)
- *   - All values > 0x64     -> percentage = null, UNKNOWN charging (UNKNOWN_VALUE)
- *     (including 0x70..0x76, 0xFD, and 0xFF; case charging is never inferred from percentage changes)
+ * Never applies left/right swapping inside the BLE decoder.
  */
 object NoiseBleDecoder {
 
@@ -39,11 +42,10 @@ object NoiseBleDecoder {
     const val TAG_CASE: Int = 0x14
 
     const val MAX_DIRECT_PERCENT_BYTE: Int = 0x64 // 100
-    const val EARBUD_CHARGING_RANGE_START: Int = 0x70 // 112 -> 94% charging
-    const val EARBUD_CHARGING_RANGE_END: Int = 0x76 // 118 -> 100% charging
-    const val EARBUD_CHARGING_BASE_PERCENT: Int = 94
-    const val EARBUD_CHARGING_FULL_SPECIAL_BYTE: Int = 0xFD // 253 -> 100% charging
-    const val UNKNOWN_SENTINEL_BYTE: Int = 0xFF // 255 -> unknown / unavailable
+    const val CHARGING_STATUS_RANGE_START: Int = 0x70 // 112 -> charging/seated status only
+    const val CHARGING_STATUS_RANGE_END: Int = 0x7F // 127 -> charging/seated status only
+    const val CHARGING_SPECIAL_BYTE: Int = 0xFD // 253 -> charging/seated status only (NOT 100%)
+    const val ABSENT_SENTINEL_BYTE: Int = 0xFF // 255 -> component absent/disconnected
 
     /**
      * Byte 0 of the 0x4351 service-data payload is a confirmed header flag byte (0x00 or 0x01).
@@ -63,8 +65,15 @@ object NoiseBleDecoder {
     }
 
     enum class DecodeStatus {
+        /** Direct numeric percentage (0x00..0x64), not charging, present. */
         VALID_READING,
+        /** Charging/seated status only (0x70..0x7F or 0xFD), preserves previous valid percentage. */
+        CHARGING_STATUS_ONLY,
+        /** Explicit component absent/disconnected sentinel (0xFF). */
+        ABSENT_COMPONENT,
+        /** Unrecognized raw byte; must not overwrite cached state or refresh timestamps. */
         UNKNOWN_VALUE,
+        /** Component TLV tag omitted from this packet; no update to that component. */
         ABSENT
     }
 
@@ -105,28 +114,50 @@ object NoiseBleDecoder {
         val rawValue: Int,
         val percentage: Int?,
         val chargingState: ChargingState,
+        val presence: ComponentPresence,
         val status: DecodeStatus,
         val note: String = ""
     ) {
-        val isValid: Boolean
+        val isValidNumeric: Boolean
             get() = status == DecodeStatus.VALID_READING && percentage != null
+
+        val isActionable: Boolean
+            get() = status == DecodeStatus.VALID_READING ||
+                status == DecodeStatus.CHARGING_STATUS_ONLY ||
+                status == DecodeStatus.ABSENT_COMPONENT
     }
 
     data class ComponentReading(
-        val percentage: Int,
+        val percentage: Int?,
         val chargingState: ChargingState,
+        val presence: ComponentPresence,
+        val status: DecodeStatus,
         val rawTag: Int,
         val rawValue: Int
     ) {
         val isCharging: Boolean
             get() = chargingState == ChargingState.CHARGING
 
+        val hasNumericPercentage: Boolean
+            get() = status == DecodeStatus.VALID_READING && percentage != null
+
+        val isChargingStatusOnly: Boolean
+            get() = status == DecodeStatus.CHARGING_STATUS_ONLY
+
+        val isAbsentComponent: Boolean
+            get() = status == DecodeStatus.ABSENT_COMPONENT
+
+        val isActionable: Boolean
+            get() = hasNumericPercentage || isChargingStatusOnly || isAbsentComponent
+
         fun toLogSummary(): String {
             val hex = "0x%02X".format(rawValue)
-            return when (chargingState) {
-                ChargingState.CHARGING -> "$percentage% Charging ($hex)"
-                ChargingState.NOT_CHARGING -> "$percentage% Not Charging ($hex)"
-                ChargingState.UNKNOWN -> "$percentage% Charging=Unknown ($hex)"
+            return when (status) {
+                DecodeStatus.VALID_READING -> "${percentage ?: "--"}% Not Charging ($hex)"
+                DecodeStatus.CHARGING_STATUS_ONLY -> "Charging status only ($hex)"
+                DecodeStatus.ABSENT_COMPONENT -> "Absent ($hex)"
+                DecodeStatus.UNKNOWN_VALUE -> "Unknown ($hex)"
+                DecodeStatus.ABSENT -> "Tag omitted"
             }
         }
     }
@@ -138,6 +169,7 @@ object NoiseBleDecoder {
         val componentName: String,
         val percentage: Int?,
         val chargingState: ChargingState,
+        val presence: ComponentPresence,
         val status: DecodeStatus,
         val note: String = ""
     ) {
@@ -162,9 +194,9 @@ object NoiseBleDecoder {
         val left: ComponentReading?,
         val right: ComponentReading?,
         val chargingCase: ComponentReading?,
-        val leftStatus: DecodeStatus = if (left != null) DecodeStatus.VALID_READING else DecodeStatus.ABSENT,
-        val rightStatus: DecodeStatus = if (right != null) DecodeStatus.VALID_READING else DecodeStatus.ABSENT,
-        val caseStatus: DecodeStatus = if (chargingCase != null) DecodeStatus.VALID_READING else DecodeStatus.ABSENT,
+        val leftStatus: DecodeStatus = left?.status ?: DecodeStatus.ABSENT,
+        val rightStatus: DecodeStatus = right?.status ?: DecodeStatus.ABSENT,
+        val caseStatus: DecodeStatus = chargingCase?.status ?: DecodeStatus.ABSENT,
         val servicePayloadHex: String,
         val rawAdvertisementHex: String,
         val tlvEntries: List<DecodedTlvEntry>,
@@ -173,7 +205,9 @@ object NoiseBleDecoder {
         val headerHex: String = ""
     ) {
         val hasAnyReading: Boolean
-            get() = left != null || right != null || chargingCase != null
+            get() = (left?.isActionable == true) ||
+                (right?.isActionable == true) ||
+                (chargingCase?.isActionable == true)
 
         val unknownTlvEntries: List<DecodedTlvEntry>
             get() = tlvEntries.filter { it.status == DecodeStatus.UNKNOWN_VALUE }
@@ -297,88 +331,75 @@ object NoiseBleDecoder {
     }
 
     /**
-     * Dedicated protocol-specific decoder for Left (0x11) and Right (0x12 / 0x13) earbud battery bytes.
-     * Never applies arbitrary offsets, bitmasks, or clamping to unverified bytes.
+     * Verified component battery byte decoder applied independently to Left (0x11),
+     * Right (0x12 / 0x13), and Charging Case (0x14).
+     *
+     * Rules:
+     * - 0x00..0x64 : Direct numeric percentage (0..100), charging = false, PRESENT
+     * - 0x70..0x7F : Charging/seated status only (percentage = null, preserve previous), charging = true, PRESENT
+     * - 0xFD       : Charging/seated status only (percentage = null, preserve previous), charging = true, PRESENT
+     * - 0xFF       : Component absent/disconnected (percentage = null, charging = false, ABSENT)
+     * - Other      : Unknown byte (percentage = null, charging = UNKNOWN, presence = UNKNOWN)
      */
-    fun decodeEarbudBatteryByte(rawByte: Int): DecodedByteResult {
+    fun decodeComponentBatteryByte(rawByte: Int): DecodedByteResult {
         val value = rawByte and 0xFF
         return when {
             value in 0..MAX_DIRECT_PERCENT_BYTE -> DecodedByteResult(
                 rawValue = value,
                 percentage = value,
                 chargingState = ChargingState.NOT_CHARGING,
+                presence = ComponentPresence.PRESENT,
                 status = DecodeStatus.VALID_READING,
-                note = "Direct earbud level ($value%, not charging)"
+                note = "Direct numeric battery ($value%, not charging)"
             )
-            value in EARBUD_CHARGING_RANGE_START..EARBUD_CHARGING_RANGE_END -> {
-                val pct = EARBUD_CHARGING_BASE_PERCENT + (value - EARBUD_CHARGING_RANGE_START)
-                DecodedByteResult(
-                    rawValue = value,
-                    percentage = pct,
-                    chargingState = ChargingState.CHARGING,
-                    status = DecodeStatus.VALID_READING,
-                    note = "Observed charging mapping 0x%02X -> %d%%".format(value, pct)
-                )
-            }
-            value == EARBUD_CHARGING_FULL_SPECIAL_BYTE -> DecodedByteResult(
+            value in CHARGING_STATUS_RANGE_START..CHARGING_STATUS_RANGE_END -> DecodedByteResult(
                 rawValue = value,
-                percentage = 100,
+                percentage = null,
                 chargingState = ChargingState.CHARGING,
-                status = DecodeStatus.VALID_READING,
-                note = "Observed full-charging byte 0xFD -> 100%"
+                presence = ComponentPresence.PRESENT,
+                status = DecodeStatus.CHARGING_STATUS_ONLY,
+                note = "Charging/seated status byte 0x%02X (preserves previous percentage)".format(value)
             )
-            value == UNKNOWN_SENTINEL_BYTE -> DecodedByteResult(
+            value == CHARGING_SPECIAL_BYTE -> DecodedByteResult(
                 rawValue = value,
                 percentage = null,
-                chargingState = ChargingState.UNKNOWN,
-                status = DecodeStatus.UNKNOWN_VALUE,
-                note = "Unknown/unavailable earbud byte 0xFF"
+                chargingState = ChargingState.CHARGING,
+                presence = ComponentPresence.PRESENT,
+                status = DecodeStatus.CHARGING_STATUS_ONLY,
+                note = "Charging/seated status byte 0xFD (preserves previous percentage)"
+            )
+            value == ABSENT_SENTINEL_BYTE -> DecodedByteResult(
+                rawValue = value,
+                percentage = null,
+                chargingState = ChargingState.NOT_CHARGING,
+                presence = ComponentPresence.ABSENT,
+                status = DecodeStatus.ABSENT_COMPONENT,
+                note = "Component absent/disconnected (0xFF)"
             )
             else -> DecodedByteResult(
                 rawValue = value,
                 percentage = null,
                 chargingState = ChargingState.UNKNOWN,
+                presence = ComponentPresence.UNKNOWN,
                 status = DecodeStatus.UNKNOWN_VALUE,
-                note = "Unverified earbud byte 0x%02X".format(value)
+                note = "Unrecognized BLE byte 0x%02X (ignored)".format(value)
             )
         }
     }
 
     /**
-     * Dedicated protocol-specific decoder for Charging Case (0x14) battery bytes.
-     * Accepts ONLY 0x00..0x64 as valid case percentages and ALWAYS reports [ChargingState.UNKNOWN]
-     * because no dedicated case-charging flag has been verified in the BLE protocol.
+     * Earbud-scoped alias for [decodeComponentBatteryByte].
      */
-    fun decodeCaseBatteryByte(rawByte: Int): DecodedByteResult {
-        val value = rawByte and 0xFF
-        return when {
-            value in 0..MAX_DIRECT_PERCENT_BYTE -> DecodedByteResult(
-                rawValue = value,
-                percentage = value,
-                chargingState = ChargingState.UNKNOWN,
-                status = DecodeStatus.VALID_READING,
-                note = "Direct case level ($value%, charging state unknown)"
-            )
-            value == UNKNOWN_SENTINEL_BYTE -> DecodedByteResult(
-                rawValue = value,
-                percentage = null,
-                chargingState = ChargingState.UNKNOWN,
-                status = DecodeStatus.UNKNOWN_VALUE,
-                note = "Unknown/unavailable case byte 0xFF"
-            )
-            else -> DecodedByteResult(
-                rawValue = value,
-                percentage = null,
-                chargingState = ChargingState.UNKNOWN,
-                status = DecodeStatus.UNKNOWN_VALUE,
-                note = "Unverified case byte 0x%02X (>0x64 rejected)".format(value)
-            )
-        }
-    }
+    fun decodeEarbudBatteryByte(rawByte: Int): DecodedByteResult = decodeComponentBatteryByte(rawByte)
 
     /**
-     * Decodes the Service Data payload associated with 16-bit UUID 0x4351, isolating earbud
-     * decoding (0x11, 0x12, 0x13) from charging-case decoding (0x14).
+     * Charging-case-scoped alias for [decodeComponentBatteryByte].
+     */
+    fun decodeCaseBatteryByte(rawByte: Int): DecodedByteResult = decodeComponentBatteryByte(rawByte)
+
+    /**
+     * Decodes the Service Data payload associated with 16-bit UUID 0x4351, parsing each component
+     * tag-value pair independently without rejecting packets where a component tag is omitted.
      */
     fun decodeServiceDataWithResult(
         serviceData: ByteArray,
@@ -439,12 +460,13 @@ object NoiseBleDecoder {
 
             val decoded = when (componentType) {
                 ComponentType.LEFT_EARBUD,
-                ComponentType.RIGHT_EARBUD -> decodeEarbudBatteryByte(rawVal)
-                ComponentType.CHARGING_CASE -> decodeCaseBatteryByte(rawVal)
+                ComponentType.RIGHT_EARBUD,
+                ComponentType.CHARGING_CASE -> decodeComponentBatteryByte(rawVal)
                 ComponentType.UNKNOWN -> DecodedByteResult(
                     rawValue = rawVal,
                     percentage = null,
                     chargingState = ChargingState.UNKNOWN,
+                    presence = ComponentPresence.UNKNOWN,
                     status = DecodeStatus.UNKNOWN_VALUE,
                     note = "Unrecognized TLV tag 0x%02X".format(tag)
                 )
@@ -458,48 +480,38 @@ object NoiseBleDecoder {
                     componentName = label,
                     percentage = decoded.percentage,
                     chargingState = decoded.chargingState,
+                    presence = decoded.presence,
                     status = decoded.status,
                     note = decoded.note
                 )
             )
 
-            val reading = if (decoded.isValid) {
-                ComponentReading(
-                    percentage = decoded.percentage!!,
-                    chargingState = decoded.chargingState,
-                    rawTag = tag,
-                    rawValue = rawVal
-                )
-            } else {
-                null
-            }
+            val candidate = ComponentReading(
+                percentage = decoded.percentage,
+                chargingState = decoded.chargingState,
+                presence = decoded.presence,
+                status = decoded.status,
+                rawTag = tag,
+                rawValue = rawVal
+            )
 
-            // Strictly isolate channels; on duplicate tags in a single packet, never let an
-            // unknown value clobber an already-decoded valid reading for that same component.
+            // Strictly isolate channels; on duplicate tags within one packet, never let an
+            // unknown/weaker value clobber an already-decoded numeric/actionable reading.
             when (componentType) {
                 ComponentType.LEFT_EARBUD -> {
-                    if (reading != null) {
-                        left = reading
-                        leftStatus = DecodeStatus.VALID_READING
-                    } else if (left == null) {
-                        leftStatus = decoded.status
-                    }
+                    val chosen = selectStrongerObservation(left, candidate)
+                    left = chosen
+                    leftStatus = chosen.status
                 }
                 ComponentType.RIGHT_EARBUD -> {
-                    if (reading != null) {
-                        right = reading
-                        rightStatus = DecodeStatus.VALID_READING
-                    } else if (right == null) {
-                        rightStatus = decoded.status
-                    }
+                    val chosen = selectStrongerObservation(right, candidate)
+                    right = chosen
+                    rightStatus = chosen.status
                 }
                 ComponentType.CHARGING_CASE -> {
-                    if (reading != null) {
-                        chargingCase = reading
-                        caseStatus = DecodeStatus.VALID_READING
-                    } else if (chargingCase == null) {
-                        caseStatus = decoded.status
-                    }
+                    val chosen = selectStrongerObservation(chargingCase, candidate)
+                    chargingCase = chosen
+                    caseStatus = chosen.status
                 }
                 ComponentType.UNKNOWN -> Unit
             }
@@ -524,7 +536,7 @@ object NoiseBleDecoder {
 
         if (!packet.hasAnyReading) {
             return DecodeResult.Rejected(
-                reason = "No valid battery TLV readings (all components unknown, unverified, or absent)",
+                reason = "No actionable battery TLV readings (all components unknown or omitted)",
                 stageHint = "TLV",
                 servicePayloadHex = serviceHex,
                 rawAdvertisementHex = rawHex,
@@ -534,6 +546,26 @@ object NoiseBleDecoder {
         }
 
         return DecodeResult.Accepted(packet = packet, headerResult = headerCheck)
+    }
+
+    private fun selectStrongerObservation(
+        existing: ComponentReading?,
+        candidate: ComponentReading
+    ): ComponentReading {
+        if (existing == null) return candidate
+        return if (observationPriority(candidate.status) > observationPriority(existing.status)) {
+            candidate
+        } else {
+            existing
+        }
+    }
+
+    private fun observationPriority(status: DecodeStatus): Int = when (status) {
+        DecodeStatus.VALID_READING -> 4
+        DecodeStatus.CHARGING_STATUS_ONLY -> 3
+        DecodeStatus.ABSENT_COMPONENT -> 2
+        DecodeStatus.UNKNOWN_VALUE -> 1
+        DecodeStatus.ABSENT -> 0
     }
 
     /**

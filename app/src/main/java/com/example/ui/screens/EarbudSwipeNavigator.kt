@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
 import com.example.ble.NoiseBleDecoder
+import com.example.data.BatterySource
+import com.example.data.ComponentPresence
 import com.example.data.ReadingFreshness
 import com.example.ui.NoiseBudsUiState
 import kotlin.math.abs
@@ -24,16 +26,21 @@ data class EarbudTelemetryDisplay(
     val side: EarbudSide,
     val percentage: Int?,
     val chargingState: NoiseBleDecoder.ChargingState,
+    val presence: ComponentPresence,
+    val percentageSource: BatterySource,
+    val chargingSource: BatterySource,
     val updatedAtMillis: Long,
+    val chargingUpdatedAtMillis: Long,
     val freshness: ReadingFreshness,
+    val chargingFreshness: ReadingFreshness,
     val tlvChannelLabel: String,
     val deviceAddressLabel: String,
     val rssiLabel: String
 )
 
 /**
- * Pure-Kotlin projection mapping [EarbudSide] and [NoiseBudsUiState] to the exact telemetry
- * shown on the Earbud Detail screen without altering underlying BLE decoder or repository data.
+ * Pure-Kotlin projection mapping [EarbudSide] and [NoiseBudsUiState] to the exact unified
+ * telemetry shown on the Earbud Detail screen without altering underlying BLE/HFP state.
  */
 fun resolveEarbudTelemetry(
     side: EarbudSide,
@@ -41,11 +48,14 @@ fun resolveEarbudTelemetry(
 ): EarbudTelemetryDisplay {
     val persisted = uiState.persisted
     val isLeft = side == EarbudSide.LEFT
+    val component = if (isLeft) persisted.leftComponent else persisted.rightComponent
 
-    val percentage = if (isLeft) persisted.leftPercent else persisted.rightPercent
-    val chargingState = if (isLeft) persisted.leftChargingState else persisted.rightChargingState
-    val updatedAtMillis = if (isLeft) persisted.leftUpdatedAt else persisted.rightUpdatedAt
+    val percentage = if (component.presence == ComponentPresence.ABSENT) null else component.percentage
+    val chargingState = component.chargingState
+    val updatedAtMillis = component.percentageUpdatedAt ?: 0L
+    val chargingUpdatedAtMillis = component.chargingUpdatedAt ?: 0L
     val freshness = if (isLeft) uiState.leftFreshness else uiState.rightFreshness
+    val chargingFreshness = if (isLeft) uiState.leftChargingFreshness else uiState.rightChargingFreshness
 
     val tlvChannelLabel = when {
         isLeft && !persisted.swapLeftRight -> "0x11"
@@ -64,8 +74,13 @@ fun resolveEarbudTelemetry(
         side = side,
         percentage = percentage,
         chargingState = chargingState,
+        presence = component.presence,
+        percentageSource = component.percentageSource,
+        chargingSource = component.chargingSource,
         updatedAtMillis = updatedAtMillis,
+        chargingUpdatedAtMillis = chargingUpdatedAtMillis,
         freshness = freshness,
+        chargingFreshness = chargingFreshness,
         tlvChannelLabel = tlvChannelLabel,
         deviceAddressLabel = deviceAddressLabel,
         rssiLabel = rssiLabel

@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ble.NoiseBleDecoder
+import com.example.data.ComponentPresence
 import com.example.data.ReadingFreshness
 import com.example.ui.theme.MonoSmallStyle
 import com.example.ui.theme.NoiseColors
@@ -354,7 +355,7 @@ fun MonochromeBatteryCard(
                 verticalAlignment = Alignment.Bottom
             ) {
                 Text(
-                    text = percentage?.let { "$it%" } ?: "--",
+                    text = percentage?.let { "$it%" } ?: "--%",
                     style = MaterialTheme.typography.displayLarge,
                     color = if (percentage != null) {
                         MaterialTheme.colorScheme.onSurface
@@ -525,6 +526,26 @@ fun formatFreshnessTimestamp(
     ReadingFreshness.STALE -> "Stale · ${formatRelativeTimestamp(timestampMillis, nowMillis)}"
 }
 
+fun formatComponentTimestamp(
+    percentageUpdatedAt: Long,
+    chargingUpdatedAt: Long,
+    nowMillis: Long,
+    percentageFreshness: ReadingFreshness,
+    chargingFreshness: ReadingFreshness,
+    chargingState: NoiseBleDecoder.ChargingState,
+    presence: ComponentPresence = ComponentPresence.UNKNOWN
+): String {
+    if (presence == ComponentPresence.ABSENT) return "Unavailable"
+    if (percentageFreshness != ReadingFreshness.UNAVAILABLE) {
+        return formatFreshnessTimestamp(percentageUpdatedAt, nowMillis, percentageFreshness)
+    }
+    if (chargingState == NoiseBleDecoder.ChargingState.CHARGING && chargingUpdatedAt > 0L) {
+        val prefix = if (chargingFreshness == ReadingFreshness.LIVE) "Charging" else "Stale · Charging"
+        return "$prefix · ${formatRelativeTimestamp(chargingUpdatedAt, nowMillis)}"
+    }
+    return "Unavailable"
+}
+
 fun formatCompactSyncTime(timestampMillis: Long, nowMillis: Long): String {
     if (timestampMillis <= 0L) return "--"
     val diffSec = ((nowMillis - timestampMillis) / 1000L).coerceAtLeast(0L)
@@ -543,9 +564,17 @@ fun formatComponentStatusLabel(
     chargingText: String,
     notChargingText: String,
     chargingUnknownText: String,
-    unavailableText: String
+    unavailableText: String,
+    presence: ComponentPresence = ComponentPresence.UNKNOWN
 ): String {
-    if (percentage == null) return unavailableText
+    if (presence == ComponentPresence.ABSENT) return unavailableText
+    if (percentage == null) {
+        return if (chargingState == NoiseBleDecoder.ChargingState.CHARGING) {
+            chargingText
+        } else {
+            unavailableText
+        }
+    }
     val base = when (chargingState) {
         NoiseBleDecoder.ChargingState.CHARGING -> chargingText
         NoiseBleDecoder.ChargingState.NOT_CHARGING -> notChargingText

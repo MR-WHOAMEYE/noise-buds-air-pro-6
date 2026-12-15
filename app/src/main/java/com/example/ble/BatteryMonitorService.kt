@@ -84,6 +84,9 @@ class BatteryMonitorService : Service() {
 
         observeTelemetry()
         startPeriodicPassiveBursts()
+        runCatching {
+            ClassicHfpBatteryMonitor.getInstance(applicationContext).startMonitoring()
+        }
         return START_STICKY
     }
 
@@ -170,6 +173,9 @@ class BatteryMonitorService : Service() {
 
     override fun onDestroy() {
         periodicScanJob?.cancel()
+        runCatching {
+            ClassicHfpBatteryMonitor.getInstance(applicationContext).stopMonitoring()
+        }
         serviceScope.cancel()
         super.onDestroy()
     }

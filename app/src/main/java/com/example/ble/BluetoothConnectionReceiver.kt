@@ -74,6 +74,10 @@ class BluetoothConnectionReceiver : BroadcastReceiver() {
                     if (!isTargetDevice) return@launch
                 }
 
+                runCatching {
+                    ClassicHfpBatteryMonitor.getInstance(appContext).pollBondedTargetAsync()
+                }
+
                 BlePipelineLogger.debug("Auto-triggering ${prefs.scanDurationSeconds}s passive BLE scan burst ($action)")
                 scanner.startScanBurst(
                     durationSeconds = prefs.scanDurationSeconds,
