@@ -411,6 +411,13 @@ fun NoiseBudsApp(
                             viewModel.startScanBurst(caller = ScanCaller.INSPECTOR)
                         }
                     },
+                    onTriggerRfcommQuery = {
+                        if (!uiState.hasBlePermissions) {
+                            permissionLauncher.launch(viewModel.requiredRuntimePermissions())
+                        } else {
+                            viewModel.triggerManualRfcommQuery()
+                        }
+                    },
                     onAdoptDetectedMac = { viewModel.adoptDetectedMacAddress() }
                 )
             }

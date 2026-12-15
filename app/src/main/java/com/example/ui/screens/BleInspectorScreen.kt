@@ -76,6 +76,7 @@ fun BleInspectorScreen(
     uiState: NoiseBudsUiState,
     onBack: () -> Unit,
     onTriggerScan: () -> Unit,
+    onTriggerRfcommQuery: () -> Unit = {},
     onAdoptDetectedMac: () -> Unit = {}
 ) {
     val scrollState = rememberScrollState()
@@ -239,7 +240,14 @@ fun BleInspectorScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            InspectorHfpDiagnosticsCard(hfpSnapshot = uiState.hfpSnapshot)
+            InspectorRfcommDiagnosticsCard(
+                rfcomm = uiState.rfcommDiagnostics,
+                persisted = persisted,
+                isBluetoothEnabled = uiState.isBluetoothEnabled,
+                hasBlePermissions = uiState.hasBlePermissions,
+                nowMillis = uiState.nowMillis,
+                onRunRfcommQuery = onTriggerRfcommQuery
+            )
 
             Spacer(modifier = Modifier.height(14.dp))
 

@@ -58,6 +58,10 @@ class BatteryMonitorService : Service() {
                     caller = ScanCaller.FOREGROUND_SERVICE,
                     replaceExisting = true
                 )
+                runCatching {
+                    ClassicRfcommBatteryClient.getInstance(applicationContext)
+                        .triggerQueryAsync(reason = "Notification scan action", isManual = false)
+                }
                 return START_STICKY
             }
         }
@@ -84,9 +88,6 @@ class BatteryMonitorService : Service() {
 
         observeTelemetry()
         startPeriodicPassiveBursts()
-        runCatching {
-            ClassicHfpBatteryMonitor.getInstance(applicationContext).startMonitoring()
-        }
         return START_STICKY
     }
 
@@ -174,7 +175,7 @@ class BatteryMonitorService : Service() {
     override fun onDestroy() {
         periodicScanJob?.cancel()
         runCatching {
-            ClassicHfpBatteryMonitor.getInstance(applicationContext).stopMonitoring()
+            ClassicRfcommBatteryClient.getInstance(applicationContext).cancelActiveQuery()
         }
         serviceScope.cancel()
         super.onDestroy()

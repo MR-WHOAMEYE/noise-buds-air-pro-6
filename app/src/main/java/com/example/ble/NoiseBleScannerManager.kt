@@ -958,9 +958,10 @@ class NoiseBleScannerManager private constructor(context: Context) : DiscoverySc
         if (identityResult !is NoiseBleDecoder.IdentityValidationResult.Accepted) return
 
         scope.launch {
-            val currentHfp = runCatching {
-                ClassicHfpBatteryMonitor.getInstance(appContext).snapshot.value
+            val rfcommClient = runCatching {
+                ClassicRfcommBatteryClient.getInstance(appContext)
             }.getOrNull()
+            val currentRfcomm = rfcommClient?.diagnostics?.value?.lastSnapshot
 
             val saved = repository.saveDecodedPacket(
                 packet = acceptedPacket,
@@ -969,7 +970,7 @@ class NoiseBleScannerManager private constructor(context: Context) : DiscoverySc
                 rssi = result.rssi,
                 timestampMillis = now,
                 identityMatch = identityResult,
-                hfpSnapshot = currentHfp
+                rfcommSnapshot = currentRfcomm
             )
 
             diagnostics.recordRepositoryPersistence(
@@ -992,6 +993,39 @@ class NoiseBleScannerManager private constructor(context: Context) : DiscoverySc
                 freshPacketReceivedInBurst.set(true)
                 WidgetUpdater.refreshAll(appContext)
                 onFreshPacketPersisted?.invoke(now, identityResult.normalizedMac)
+
+                // If BLE reported charging-status-only (0x70-0x7F / 0xFD) for any component whose
+                // percentage is missing or stale, launch a rate-limited Classic RFCOMM query.
+                val latestState = repository.getCurrentState()
+                val needsRfcommEnrichment =
+                    (acceptedPacket.left?.status == NoiseBleDecoder.DecodeStatus.CHARGING_STATUS_ONLY &&
+                        (latestState.rawLeft.percentage == null ||
+                            latestState.rawLeft.percentageFreshness(
+                                nowMillis = now,
+                                liveSessionPercentageAt = latestState.liveRawLeftPercentageAt,
+                                requireLiveSession = true
+                            ) != com.example.data.ReadingFreshness.LIVE)) ||
+                    (acceptedPacket.right?.status == NoiseBleDecoder.DecodeStatus.CHARGING_STATUS_ONLY &&
+                        (latestState.rawRight.percentage == null ||
+                            latestState.rawRight.percentageFreshness(
+                                nowMillis = now,
+                                liveSessionPercentageAt = latestState.liveRawRightPercentageAt,
+                                requireLiveSession = true
+                            ) != com.example.data.ReadingFreshness.LIVE)) ||
+                    (acceptedPacket.chargingCase?.status == NoiseBleDecoder.DecodeStatus.CHARGING_STATUS_ONLY &&
+                        (latestState.chargingCase.percentage == null ||
+                            latestState.chargingCase.percentageFreshness(
+                                nowMillis = now,
+                                liveSessionPercentageAt = latestState.liveCasePercentageAt,
+                                requireLiveSession = true
+                            ) != com.example.data.ReadingFreshness.LIVE))
+
+                if (needsRfcommEnrichment) {
+                    rfcommClient?.triggerQueryAsync(
+                        reason = "BLE charging-only status with missing/stale percentage",
+                        isManual = false
+                    )
+                }
             }
         }
     }

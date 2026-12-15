@@ -75,7 +75,13 @@ class BluetoothConnectionReceiver : BroadcastReceiver() {
                 }
 
                 runCatching {
-                    ClassicHfpBatteryMonitor.getInstance(appContext).pollBondedTargetAsync()
+                    val triggerReason = if (action == BluetoothDevice.ACTION_ACL_CONNECTED) {
+                        "ACL connected"
+                    } else {
+                        "Bluetooth adapter enabled"
+                    }
+                    ClassicRfcommBatteryClient.getInstance(appContext)
+                        .triggerQueryAsync(reason = triggerReason, isManual = false)
                 }
 
                 BlePipelineLogger.debug("Auto-triggering ${prefs.scanDurationSeconds}s passive BLE scan burst ($action)")

@@ -11,9 +11,9 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.ble.BlePipelineLogger
-import com.example.ble.HfpTelemetrySnapshot
 import com.example.ble.NoiseBleDecoder
 import com.example.ble.NoiseBleDecoder.ChargingState
+import com.example.ble.RfcommBatterySnapshot
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
@@ -109,6 +109,10 @@ data class PersistedBudsState(
     val lastRefreshStatus: RefreshOutcomeStatus = RefreshOutcomeStatus.NONE,
     val lastRefreshMessage: String = "",
     val lastRefreshAt: Long = 0L,
+    // Optional Classic RFCOMM telemetry query metadata
+    val lastRfcommQueryAt: Long = 0L,
+    val lastRfcommSuccessAt: Long = 0L,
+    val lastRfcommStatus: String = "",
     // Settings
     val onboardingCompleted: Boolean = false,
     val targetMacAddress: String = NoiseBleDecoder.DEFAULT_MAC_ADDRESS,
@@ -330,6 +334,10 @@ private class DataStoreTelemetryStore(
         val LAST_REFRESH_MESSAGE = stringPreferencesKey("last_refresh_message")
         val LAST_REFRESH_AT = longPreferencesKey("last_refresh_at")
 
+        val LAST_RFCOMM_QUERY_AT = longPreferencesKey("last_rfcomm_query_at")
+        val LAST_RFCOMM_SUCCESS_AT = longPreferencesKey("last_rfcomm_success_at")
+        val LAST_RFCOMM_STATUS = stringPreferencesKey("last_rfcomm_status")
+
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
         val TARGET_MAC = stringPreferencesKey("target_mac")
         val SWAP_LEFT_RIGHT = booleanPreferencesKey("swap_left_right")
@@ -372,8 +380,8 @@ private class DataStoreTelemetryStore(
     }
 
     private fun parseSource(raw: String?, fallbackIfPresent: Boolean): BatterySource {
-        raw?.let {
-            runCatching { BatterySource.valueOf(it) }.getOrNull()?.let { parsed -> return parsed }
+        if (raw != null) {
+            return runCatching { BatterySource.valueOf(raw) }.getOrDefault(BatterySource.NONE)
         }
         return if (fallbackIfPresent) BatterySource.BLE else BatterySource.NONE
     }
@@ -547,6 +555,9 @@ private class DataStoreTelemetryStore(
             lastRefreshStatus = refreshStatus,
             lastRefreshMessage = prefs[Keys.LAST_REFRESH_MESSAGE] ?: "",
             lastRefreshAt = prefs[Keys.LAST_REFRESH_AT] ?: 0L,
+            lastRfcommQueryAt = prefs[Keys.LAST_RFCOMM_QUERY_AT] ?: 0L,
+            lastRfcommSuccessAt = prefs[Keys.LAST_RFCOMM_SUCCESS_AT] ?: 0L,
+            lastRfcommStatus = prefs[Keys.LAST_RFCOMM_STATUS] ?: "",
             onboardingCompleted = onboardingCompleted,
             targetMacAddress = resolvedTargetMac,
             swapLeftRight = prefs[Keys.SWAP_LEFT_RIGHT] ?: false,
@@ -639,6 +650,22 @@ private class DataStoreTelemetryStore(
         prefs[Keys.LAST_REFRESH_MESSAGE] = state.lastRefreshMessage
         prefs[Keys.LAST_REFRESH_AT] = state.lastRefreshAt
 
+        if (state.lastRfcommQueryAt > 0L) {
+            prefs[Keys.LAST_RFCOMM_QUERY_AT] = state.lastRfcommQueryAt
+        } else {
+            prefs.remove(Keys.LAST_RFCOMM_QUERY_AT)
+        }
+        if (state.lastRfcommSuccessAt > 0L) {
+            prefs[Keys.LAST_RFCOMM_SUCCESS_AT] = state.lastRfcommSuccessAt
+        } else {
+            prefs.remove(Keys.LAST_RFCOMM_SUCCESS_AT)
+        }
+        if (state.lastRfcommStatus.isNotBlank()) {
+            prefs[Keys.LAST_RFCOMM_STATUS] = state.lastRfcommStatus
+        } else {
+            prefs.remove(Keys.LAST_RFCOMM_STATUS)
+        }
+
         prefs[Keys.ONBOARDING_COMPLETED] = state.onboardingCompleted
         prefs[Keys.TARGET_MAC] = state.targetMacAddress
         prefs[Keys.SWAP_LEFT_RIGHT] = state.swapLeftRight
@@ -699,8 +726,8 @@ class BatteryRepository internal constructor(
     suspend fun getCurrentState(): PersistedBudsState = stateFlow.first()
 
     /**
-     * Merges and persists a decoded BLE 0x4351 packet (with optional current HFP snapshot for
-     * charging-status enrichment) atomically via [HybridBatteryMerger].
+     * Merges and persists a decoded BLE 0x4351 packet (with optional validated Classic RFCOMM
+     * snapshot for charging-status enrichment) atomically via [HybridBatteryMerger].
      *
      * Isolation & freshness guarantees:
      * - Direct numeric BLE bytes update percentage, charging (= false), presence, and timestamps.
@@ -716,7 +743,7 @@ class BatteryRepository internal constructor(
         rssi: Int?,
         timestampMillis: Long = System.currentTimeMillis(),
         identityMatch: NoiseBleDecoder.IdentityValidationResult.Accepted? = null,
-        hfpSnapshot: HfpTelemetrySnapshot? = null
+        rfcommSnapshot: RfcommBatterySnapshot? = null
     ): Boolean {
         if (!packet.hasAnyReading) {
             BlePipelineLogger.warn("repo_reject reason=\"Packet contains no actionable battery readings\" mac=$macAddress")
@@ -750,9 +777,10 @@ class BatteryRepository internal constructor(
                         }
                     }
 
-                    val matchingHfp = hfpSnapshot?.takeIf {
-                        it.targetMacAddress.isBlank() ||
-                            it.targetMacAddress.equals(current.targetMacAddress.trim(), ignoreCase = true)
+                    val matchingRfcomm = rfcommSnapshot?.takeIf {
+                        it.identityValidated &&
+                            (it.targetMacAddress.isBlank() ||
+                                it.targetMacAddress.equals(current.targetMacAddress.trim(), ignoreCase = true))
                     }
 
                     val merged = HybridBatteryMerger.mergeBlePacket(
@@ -760,7 +788,7 @@ class BatteryRepository internal constructor(
                         currentRight = current.rawRight,
                         currentCase = current.chargingCase,
                         packet = packet,
-                        hfpSnapshot = matchingHfp,
+                        rfcommSnapshot = matchingRfcomm,
                         timestampMillis = timestampMillis
                     )
                     mergedResult = merged
@@ -835,17 +863,23 @@ class BatteryRepository internal constructor(
     }
 
     /**
-     * Merges an optional Classic Bluetooth HFP snapshot into the persisted unified state ONLY
-     * when the snapshot belongs to the currently configured headset MAC and yields a valid
-     * state improvement according to [HybridBatteryMerger] priority rules.
+     * Merges an optional identity-validated Classic Bluetooth RFCOMM battery snapshot into the
+     * persisted unified state ONLY when the snapshot belongs to the currently configured headset
+     * MAC and yields a valid state improvement according to [HybridBatteryMerger] priority rules.
      */
-    suspend fun mergeHfpTelemetry(
-        snapshot: HfpTelemetrySnapshot,
-        timestampMillis: Long = System.currentTimeMillis()
+    suspend fun mergeRfcommTelemetry(
+        snapshot: RfcommBatterySnapshot,
+        timestampMillis: Long = snapshot.receivedAt
     ): Boolean {
-        if (!snapshot.hasAnyBatteryReading || snapshot.isTargetConnected == false) return false
+        if (!snapshot.identityValidated || !snapshot.hasAnyValidPercentage) return false
         val snapMac = snapshot.targetMacAddress.trim().uppercase()
         if (!NoiseBleDecoder.isValidMacAddress(snapMac)) return false
+        val effectiveTs = if (timestampMillis > 0L) timestampMillis else System.currentTimeMillis()
+        val effectiveSnapshot = if (snapshot.receivedAt == effectiveTs) {
+            snapshot
+        } else {
+            snapshot.copy(receivedAt = effectiveTs)
+        }
 
         var committed = false
         var mergedResult: HybridBatteryMerger.MergedDeviceSnapshot? = null
@@ -861,11 +895,11 @@ class BatteryRepository internal constructor(
                         return@update current
                     }
 
-                    val merged = HybridBatteryMerger.mergeHfpSnapshot(
+                    val merged = HybridBatteryMerger.mergeRfcommSnapshot(
                         currentLeft = current.rawLeft,
                         currentRight = current.rawRight,
                         currentCase = current.chargingCase,
-                        snapshot = snapshot
+                        snapshot = effectiveSnapshot
                     )
                     if (!merged.anyChanged) return@update current
                     mergedResult = merged
@@ -876,9 +910,9 @@ class BatteryRepository internal constructor(
                         val lastPoint = existing.lastOrNull()
                         val shouldRecord = lastPoint == null ||
                             lastPoint.percentage != casePct ||
-                            (timestampMillis - lastPoint.timestampMillis) >= HISTORY_MIN_INTERVAL_MS
+                            (effectiveTs - lastPoint.timestampMillis) >= HISTORY_MIN_INTERVAL_MS
                         if (shouldRecord) {
-                            existing.add(BatteryHistoryPoint(timestampMillis, casePct))
+                            existing.add(BatteryHistoryPoint(effectiveTs, casePct))
                             existing.takeLast(MAX_HISTORY_POINTS)
                         } else {
                             existing
@@ -892,7 +926,7 @@ class BatteryRepository internal constructor(
                         rawLeft = merged.rawLeft,
                         rawRight = merged.rawRight,
                         chargingCase = merged.chargingCase,
-                        lastSyncedAt = maxOf(current.lastSyncedAt, timestampMillis),
+                        lastSyncedAt = maxOf(current.lastSyncedAt, effectiveTs),
                         caseHistory = updatedHistory
                     )
                 }
@@ -901,16 +935,16 @@ class BatteryRepository internal constructor(
                 if (committed && merged != null) {
                     val prev = _liveSessionMarkers.value
                     _liveSessionMarkers.value = prev.copy(
-                        overallSyncedAt = maxOf(prev.overallSyncedAt, timestampMillis),
-                        rawLeftPercentageAt = if (merged.leftPercentageUpdated) timestampMillis else prev.rawLeftPercentageAt,
-                        rawLeftChargingAt = if (merged.leftChargingUpdated) timestampMillis else prev.rawLeftChargingAt,
-                        rawLeftPresenceAt = if (merged.leftPresenceUpdated) timestampMillis else prev.rawLeftPresenceAt,
-                        rawRightPercentageAt = if (merged.rightPercentageUpdated) timestampMillis else prev.rawRightPercentageAt,
-                        rawRightChargingAt = if (merged.rightChargingUpdated) timestampMillis else prev.rawRightChargingAt,
-                        rawRightPresenceAt = if (merged.rightPresenceUpdated) timestampMillis else prev.rawRightPresenceAt,
-                        casePercentageAt = if (merged.casePercentageUpdated) timestampMillis else prev.casePercentageAt,
-                        caseChargingAt = if (merged.caseChargingUpdated) timestampMillis else prev.caseChargingAt,
-                        casePresenceAt = if (merged.casePresenceUpdated) timestampMillis else prev.casePresenceAt
+                        overallSyncedAt = maxOf(prev.overallSyncedAt, effectiveTs),
+                        rawLeftPercentageAt = if (merged.leftPercentageUpdated) effectiveTs else prev.rawLeftPercentageAt,
+                        rawLeftChargingAt = if (merged.leftChargingUpdated) effectiveTs else prev.rawLeftChargingAt,
+                        rawLeftPresenceAt = if (merged.leftPresenceUpdated) effectiveTs else prev.rawLeftPresenceAt,
+                        rawRightPercentageAt = if (merged.rightPercentageUpdated) effectiveTs else prev.rawRightPercentageAt,
+                        rawRightChargingAt = if (merged.rightChargingUpdated) effectiveTs else prev.rawRightChargingAt,
+                        rawRightPresenceAt = if (merged.rightPresenceUpdated) effectiveTs else prev.rawRightPresenceAt,
+                        casePercentageAt = if (merged.casePercentageUpdated) effectiveTs else prev.casePercentageAt,
+                        caseChargingAt = if (merged.caseChargingUpdated) effectiveTs else prev.caseChargingAt,
+                        casePresenceAt = if (merged.casePresenceUpdated) effectiveTs else prev.casePresenceAt
                     )
                 }
             } finally {
@@ -918,6 +952,24 @@ class BatteryRepository internal constructor(
             }
         }
         return committed
+    }
+
+    suspend fun recordRfcommQueryMetadata(
+        queriedAt: Long,
+        succeededAt: Long?,
+        statusLabel: String
+    ) {
+        commitMutex.withLock {
+            store.update { current ->
+                current.copy(
+                    lastRfcommQueryAt = maxOf(current.lastRfcommQueryAt, queriedAt),
+                    lastRfcommSuccessAt = succeededAt?.takeIf { it > 0L }
+                        ?.let { maxOf(current.lastRfcommSuccessAt, it) }
+                        ?: current.lastRfcommSuccessAt,
+                    lastRfcommStatus = statusLabel
+                )
+            }
+        }
     }
 
     suspend fun recordRefreshOutcome(
@@ -1001,7 +1053,10 @@ class BatteryRepository internal constructor(
                             caseHistory = emptyList(),
                             lastRefreshStatus = RefreshOutcomeStatus.NONE,
                             lastRefreshMessage = "",
-                            lastRefreshAt = 0L
+                            lastRefreshAt = 0L,
+                            lastRfcommQueryAt = 0L,
+                            lastRfcommSuccessAt = 0L,
+                            lastRfcommStatus = ""
                         )
                     } else {
                         current.copy(
@@ -1056,7 +1111,10 @@ class BatteryRepository internal constructor(
                             caseHistory = emptyList(),
                             lastRefreshStatus = RefreshOutcomeStatus.NONE,
                             lastRefreshMessage = "",
-                            lastRefreshAt = 0L
+                            lastRefreshAt = 0L,
+                            lastRfcommQueryAt = 0L,
+                            lastRfcommSuccessAt = 0L,
+                            lastRfcommStatus = ""
                         )
                     } else {
                         current.copy(
@@ -1120,7 +1178,10 @@ class BatteryRepository internal constructor(
                         caseHistory = emptyList(),
                         lastRefreshStatus = RefreshOutcomeStatus.NONE,
                         lastRefreshMessage = "",
-                        lastRefreshAt = 0L
+                        lastRefreshAt = 0L,
+                        lastRfcommQueryAt = 0L,
+                        lastRfcommSuccessAt = 0L,
+                        lastRfcommStatus = ""
                     )
                 }
                 _liveSessionMarkers.value = LiveSessionMarkers()

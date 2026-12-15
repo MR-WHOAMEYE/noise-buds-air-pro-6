@@ -1,25 +1,27 @@
 package com.example.data
 
-import com.example.ble.HfpPrimaryEarbud
-import com.example.ble.HfpTelemetryParser
-import com.example.ble.HfpTelemetrySnapshot
 import com.example.ble.NoiseBleDecoder
 import com.example.ble.NoiseBleDecoder.DecodeStatus
+import com.example.ble.RfcommBatteryProtocol
+import com.example.ble.RfcommBatterySnapshot
 
 /**
  * Single authoritative hybrid state merger combining BLE 0x4351 (primary) and optional
- * Classic Bluetooth HFP telemetry (secondary) for Left, Right, and Charging Case.
+ * Classic Bluetooth RFCOMM telemetry (secondary) independently for Left, Right, and Charging Case.
  *
  * Guarantees:
- * - Direct BLE numeric percentages (0x00..0x64) remain authoritative and set charging = false.
- * - BLE charging-status bytes (0x70..0x7F, 0xFD) set charging = true, preserve previous valid
- *   percentage (without refreshing percentageUpdatedAt), or adopt newer valid HFP component
- *   metadata / verified primary earbud fallback when available.
+ * - Direct BLE numeric percentages (0x00..0x64) remain authoritative for percentage, set
+ *   charging = false, update percentage & charging timestamps, and reject older RFCOMM readings.
+ * - BLE charging-status bytes (0x70..0x7F, 0xFD) set charging = true (chargingSource = BLE),
+ *   update chargingUpdatedAt, and prefer a fresh valid RFCOMM percentage for that component; if
+ *   RFCOMM is unavailable, preserve the previously cached valid percentage WITHOUT refreshing
+ *   percentageUpdatedAt (or keep null if none exists).
  * - BLE absent sentinel (0xFF) clears percentage to null, sets charging = false and presence = ABSENT,
- *   and is never silently overridden by HFP.
+ *   and is never silently restored by an older or asynchronous RFCOMM response.
  * - Unknown BLE bytes never alter percentage, charging state, presence, or valid timestamps.
- * - Overall HFP readings NEVER populate the charging case and are NEVER copied to both earbuds.
- * - Older HFP data NEVER overwrites newer BLE percentages or charging states.
+ * - RFCOMM NEVER fabricates or modifies charging states (including charging case).
+ * - Delayed asynchronous RFCOMM responses whose query started before a newer BLE reading NEVER
+ *   overwrite the newer BLE reading.
  * - Percentage, charging, and presence timestamps remain strictly independent.
  */
 object HybridBatteryMerger {
@@ -52,61 +54,46 @@ object HybridBatteryMerger {
     )
 
     /**
-     * Merges a decoded BLE 0x4351 packet (with optional current HFP snapshot for charging-status
-     * enrichment) into the raw Left, Right, and Case component states.
+     * Merges a decoded BLE 0x4351 packet (with optional validated RFCOMM snapshot for
+     * charging-status enrichment) into the raw Left, Right, and Case component states.
      *
      * Note: Operates strictly on raw BLE channels (0x11 = rawLeft, 0x12/0x13 = rawRight, 0x14 = case).
-     * Any user-configured Left/Right swap stays strictly in the presentation layer.
+     * Presentation-layer Left/Right swapping stays strictly in [PersistedBudsState].
      */
     fun mergeBlePacket(
         currentLeft: ComponentBatteryState,
         currentRight: ComponentBatteryState,
         currentCase: ComponentBatteryState,
         packet: NoiseBleDecoder.DecodedBatteryPacket,
-        hfpSnapshot: HfpTelemetrySnapshot? = null,
+        rfcommSnapshot: RfcommBatterySnapshot? = null,
         timestampMillis: Long
     ): MergedDeviceSnapshot {
-        val activeHfp = hfpSnapshot?.takeIf { it.isTargetConnected != false }
-
-        val leftHfpOverall = if (activeHfp?.primaryEarbud == HfpPrimaryEarbud.LEFT) {
-            activeHfp.overallBatteryPercent
-        } else {
-            null
-        }
-        val rightHfpOverall = if (activeHfp?.primaryEarbud == HfpPrimaryEarbud.RIGHT) {
-            activeHfp.overallBatteryPercent
-        } else {
-            null
-        }
+        val validRfcomm = rfcommSnapshot?.takeIf { it.identityValidated && it.hasAnyValidPercentage }
 
         val leftMerged = mergeBleComponent(
             current = currentLeft,
             bleObservation = packet.left,
-            hfpComponentPercent = activeHfp?.leftBatteryPercent,
-            hfpComponentUpdatedAt = activeHfp?.metadataUpdatedAt,
-            hfpOverallPrimaryPercent = leftHfpOverall,
-            hfpOverallUpdatedAt = activeHfp?.overallBatteryUpdatedAt,
+            rfcommComponentPercent = validRfcomm?.leftPercentage,
+            rfcommOrderingTimestamp = validRfcomm?.effectiveOrderingTimestamp,
+            rfcommReceivedAt = validRfcomm?.receivedAt,
             timestampMillis = timestampMillis
         )
 
         val rightMerged = mergeBleComponent(
             current = currentRight,
             bleObservation = packet.right,
-            hfpComponentPercent = activeHfp?.rightBatteryPercent,
-            hfpComponentUpdatedAt = activeHfp?.metadataUpdatedAt,
-            hfpOverallPrimaryPercent = rightHfpOverall,
-            hfpOverallUpdatedAt = activeHfp?.overallBatteryUpdatedAt,
+            rfcommComponentPercent = validRfcomm?.rightPercentage,
+            rfcommOrderingTimestamp = validRfcomm?.effectiveOrderingTimestamp,
+            rfcommReceivedAt = validRfcomm?.receivedAt,
             timestampMillis = timestampMillis
         )
 
-        // Overall HFP fallback is NEVER passed to the charging case.
         val caseMerged = mergeBleComponent(
             current = currentCase,
             bleObservation = packet.chargingCase,
-            hfpComponentPercent = activeHfp?.caseBatteryPercent,
-            hfpComponentUpdatedAt = activeHfp?.metadataUpdatedAt,
-            hfpOverallPrimaryPercent = null,
-            hfpOverallUpdatedAt = null,
+            rfcommComponentPercent = validRfcomm?.casePercentage,
+            rfcommOrderingTimestamp = validRfcomm?.effectiveOrderingTimestamp,
+            rfcommReceivedAt = validRfcomm?.receivedAt,
             timestampMillis = timestampMillis
         )
 
@@ -127,15 +114,14 @@ object HybridBatteryMerger {
     }
 
     /**
-     * Merges a single component's BLE TLV observation according to the verified protocol rules.
+     * Merges a single component's BLE TLV observation according to verified protocol rules.
      */
     fun mergeBleComponent(
         current: ComponentBatteryState,
         bleObservation: NoiseBleDecoder.ComponentReading?,
-        hfpComponentPercent: Int? = null,
-        hfpComponentUpdatedAt: Long? = null,
-        hfpOverallPrimaryPercent: Int? = null,
-        hfpOverallUpdatedAt: Long? = null,
+        rfcommComponentPercent: Int? = null,
+        rfcommOrderingTimestamp: Long? = null,
+        rfcommReceivedAt: Long? = null,
         timestampMillis: Long
     ): ComponentMergeOutcome {
         if (bleObservation == null) {
@@ -148,6 +134,7 @@ object HybridBatteryMerger {
         }
 
         return when (bleObservation.status) {
+            // Omitted TLV tag -> no update to this component (distinct from explicit 0xFF absent)
             DecodeStatus.ABSENT -> ComponentMergeOutcome(
                 state = current,
                 percentageUpdated = false,
@@ -208,22 +195,22 @@ object HybridBatteryMerger {
             }
 
             // 0x70..0x7F or 0xFD: Charging/seated status only.
-            // Sets charging = true, updates chargingUpdatedAt, and resolves percentage by priority:
-            //   1. Newer valid component-specific HFP percentage (if strictly newer or no cached BLE pct)
-            //   2. Previously cached valid percentage (preserving its original percentageUpdatedAt!)
-            //   3. Verified primary earbud overall HFP fallback (only if explicitly established)
-            //   4. null (never fabricated)
+            // Sets charging = true (chargingSource = BLE), updates chargingUpdatedAt, and resolves percentage:
+            //   1. Fresh valid RFCOMM percentage for this component (when newer than cached pct or cached is null)
+            //   2. Previously cached valid percentage (preserving its ORIGINAL percentageUpdatedAt & source!)
+            //   3. null (never fabricated)
             DecodeStatus.CHARGING_STATUS_ONLY -> {
-                val validHfpComp = HfpTelemetryParser.parseOverallBatteryPercent(hfpComponentPercent)
-                val validHfpOverall = HfpTelemetryParser.parseOverallBatteryPercent(hfpOverallPrimaryPercent)
+                val validRfcommPct = rfcommComponentPercent?.let {
+                    RfcommBatteryProtocol.parseBatteryPercentageByte(it)
+                }
 
                 val existingValidPct = if (current.presence == ComponentPresence.ABSENT) null else current.percentage
                 val existingPctTs = if (existingValidPct != null) (current.percentageUpdatedAt ?: 0L) else 0L
-                val hfpCompTs = hfpComponentUpdatedAt ?: 0L
+                val rfcommOrderTs = rfcommOrderingTimestamp ?: rfcommReceivedAt ?: 0L
+                val rfcommTs = rfcommReceivedAt ?: rfcommOrderTs
 
-                val useHfpComponent = validHfpComp != null && (
-                    existingValidPct == null ||
-                        (hfpCompTs > existingPctTs)
+                val useRfcomm = validRfcommPct != null && rfcommTs > 0L && (
+                    existingValidPct == null || rfcommOrderTs > existingPctTs
                     )
 
                 val finalPct: Int?
@@ -232,10 +219,10 @@ object HybridBatteryMerger {
                 val pctWasUpdated: Boolean
 
                 when {
-                    useHfpComponent -> {
-                        finalPct = validHfpComp
-                        finalPctSource = BatterySource.HFP_COMPONENT
-                        finalPctUpdatedAt = if (hfpCompTs > 0L) hfpCompTs else timestampMillis
+                    useRfcomm -> {
+                        finalPct = validRfcommPct
+                        finalPctSource = BatterySource.RFCOMM
+                        finalPctUpdatedAt = rfcommTs
                         pctWasUpdated = true
                     }
                     existingValidPct != null -> {
@@ -243,12 +230,6 @@ object HybridBatteryMerger {
                         finalPctSource = current.percentageSource
                         finalPctUpdatedAt = current.percentageUpdatedAt
                         pctWasUpdated = false
-                    }
-                    validHfpOverall != null -> {
-                        finalPct = validHfpOverall
-                        finalPctSource = BatterySource.HFP_PRIMARY_FALLBACK
-                        finalPctUpdatedAt = hfpOverallUpdatedAt?.takeIf { it > 0L } ?: timestampMillis
-                        pctWasUpdated = true
                     }
                     else -> {
                         finalPct = null
@@ -279,18 +260,24 @@ object HybridBatteryMerger {
     }
 
     /**
-     * Merges an optional Classic Bluetooth HFP snapshot into Left, Right, and Charging Case states.
-     * Enforces BLE priority, never overrides BLE ABSENT components, never copies overall HFP
-     * readings to both earbuds, and never applies overall HFP readings to the charging case.
+     * Merges an identity-validated Classic Bluetooth RFCOMM battery snapshot independently
+     * across Left, Right, and Charging Case.
+     *
+     * Rules enforced:
+     * - Rejects unvalidated snapshots (`identityValidated == false`).
+     * - Direct numeric BLE readings stay authoritative (delayed or stale RFCOMM never overwrites them).
+     * - Never restores a component marked [ComponentPresence.ABSENT] by BLE `0xFF`.
+     * - Never fabricates or modifies charging states (especially charging case).
+     * - Keeps RFCOMM percentage timestamps strictly independent of BLE charging timestamps.
      */
-    fun mergeHfpSnapshot(
+    fun mergeRfcommSnapshot(
         currentLeft: ComponentBatteryState,
         currentRight: ComponentBatteryState,
         currentCase: ComponentBatteryState,
-        snapshot: HfpTelemetrySnapshot,
+        snapshot: RfcommBatterySnapshot,
         freshnessWindowMs: Long = BatteryRepository.FRESHNESS_WINDOW_MS
     ): MergedDeviceSnapshot {
-        if (!snapshot.hasAnyBatteryReading || snapshot.isTargetConnected == false) {
+        if (!snapshot.identityValidated || !snapshot.hasAnyValidPercentage) {
             return MergedDeviceSnapshot(
                 rawLeft = currentLeft,
                 rawRight = currentRight,
@@ -307,40 +294,27 @@ object HybridBatteryMerger {
             )
         }
 
-        val leftMerged = mergeHfpComponent(
+        val leftMerged = mergeRfcommComponent(
             current = currentLeft,
-            isCase = false,
-            isVerifiedPrimaryEarbud = snapshot.primaryEarbud == HfpPrimaryEarbud.LEFT,
-            hfpComponentPercent = snapshot.leftBatteryPercent,
-            hfpComponentCharging = snapshot.leftCharging,
-            hfpOverallPercent = snapshot.overallBatteryPercent,
-            hfpMetadataTimestampMillis = snapshot.metadataUpdatedAt,
-            hfpOverallTimestampMillis = snapshot.overallBatteryUpdatedAt,
+            rfcommPercent = snapshot.leftPercentage,
+            queryStartedAt = snapshot.effectiveOrderingTimestamp,
+            receivedAt = snapshot.receivedAt,
             freshnessWindowMs = freshnessWindowMs
         )
 
-        val rightMerged = mergeHfpComponent(
+        val rightMerged = mergeRfcommComponent(
             current = currentRight,
-            isCase = false,
-            isVerifiedPrimaryEarbud = snapshot.primaryEarbud == HfpPrimaryEarbud.RIGHT,
-            hfpComponentPercent = snapshot.rightBatteryPercent,
-            hfpComponentCharging = snapshot.rightCharging,
-            hfpOverallPercent = snapshot.overallBatteryPercent,
-            hfpMetadataTimestampMillis = snapshot.metadataUpdatedAt,
-            hfpOverallTimestampMillis = snapshot.overallBatteryUpdatedAt,
+            rfcommPercent = snapshot.rightPercentage,
+            queryStartedAt = snapshot.effectiveOrderingTimestamp,
+            receivedAt = snapshot.receivedAt,
             freshnessWindowMs = freshnessWindowMs
         )
 
-        // Charging case NEVER uses overall HFP fallback.
-        val caseMerged = mergeHfpComponent(
+        val caseMerged = mergeRfcommComponent(
             current = currentCase,
-            isCase = true,
-            isVerifiedPrimaryEarbud = false,
-            hfpComponentPercent = snapshot.caseBatteryPercent,
-            hfpComponentCharging = snapshot.caseCharging,
-            hfpOverallPercent = null,
-            hfpMetadataTimestampMillis = snapshot.metadataUpdatedAt,
-            hfpOverallTimestampMillis = null,
+            rfcommPercent = snapshot.casePercentage,
+            queryStartedAt = snapshot.effectiveOrderingTimestamp,
+            receivedAt = snapshot.receivedAt,
             freshnessWindowMs = freshnessWindowMs
         )
 
@@ -360,18 +334,14 @@ object HybridBatteryMerger {
         )
     }
 
-    fun mergeHfpComponent(
+    fun mergeRfcommComponent(
         current: ComponentBatteryState,
-        isCase: Boolean,
-        isVerifiedPrimaryEarbud: Boolean,
-        hfpComponentPercent: Int?,
-        hfpComponentCharging: Boolean?,
-        hfpOverallPercent: Int?,
-        hfpMetadataTimestampMillis: Long?,
-        hfpOverallTimestampMillis: Long?,
+        rfcommPercent: Int?,
+        queryStartedAt: Long,
+        receivedAt: Long,
         freshnessWindowMs: Long = BatteryRepository.FRESHNESS_WINDOW_MS
     ): ComponentMergeOutcome {
-        // Explicit BLE ABSENT (0xFF) is never silently overridden by HFP.
+        // Explicit BLE ABSENT (0xFF) must NEVER be silently restored by an RFCOMM response.
         if (current.presence == ComponentPresence.ABSENT) {
             return ComponentMergeOutcome(
                 state = current,
@@ -381,102 +351,73 @@ object HybridBatteryMerger {
             )
         }
 
-        val validCompPct = HfpTelemetryParser.parseOverallBatteryPercent(hfpComponentPercent)
-        val validOverallPct = if (!isCase && isVerifiedPrimaryEarbud) {
-            HfpTelemetryParser.parseOverallBatteryPercent(hfpOverallPercent)
-        } else {
-            null
+        val validPct = rfcommPercent?.let { RfcommBatteryProtocol.parseBatteryPercentageByte(it) }
+        if (validPct == null || receivedAt <= 0L) {
+            return ComponentMergeOutcome(
+                state = current,
+                percentageUpdated = false,
+                chargingUpdated = false,
+                presenceUpdated = false
+            )
         }
 
-        val metaTs = hfpMetadataTimestampMillis ?: 0L
-        val overallTs = hfpOverallTimestampMillis ?: 0L
+        val orderingTs = if (queryStartedAt > 0L) queryStartedAt else receivedAt
         val currentPctTs = current.percentageUpdatedAt ?: 0L
-        val currentChargeTs = current.chargingUpdatedAt ?: 0L
 
-        var nextPct = current.percentage
-        var nextPctSource = current.percentageSource
-        var nextPctUpdatedAt = current.percentageUpdatedAt
-        var pctUpdated = false
-
-        // 1. Component-specific HFP percentage (keys 10/11/12)
-        if (validCompPct != null && metaTs > 0L) {
-            val bleNumericIsFreshAndNewerOrEqual = current.percentageSource == BatterySource.BLE &&
-                current.percentage != null &&
-                current.charging != true &&
-                (metaTs <= currentPctTs || (metaTs - currentPctTs) <= freshnessWindowMs)
-
-            val hfpIsOlderThanExisting = current.percentage != null && metaTs <= currentPctTs
-
-            if (!bleNumericIsFreshAndNewerOrEqual && !hfpIsOlderThanExisting) {
-                nextPct = validCompPct
-                nextPctSource = BatterySource.HFP_COMPONENT
-                nextPctUpdatedAt = metaTs
-                pctUpdated = true
-            }
-        } else if (validOverallPct != null && overallTs > 0L) {
-            // 2. Verified primary earbud overall HFP fallback ONLY when no valid percentage exists
-            //    (or updating an existing HFP_PRIMARY_FALLBACK with a newer reading).
-            val canApplyOverall = current.percentage == null ||
-                (current.percentageSource == BatterySource.HFP_PRIMARY_FALLBACK && overallTs > currentPctTs)
-            if (canApplyOverall) {
-                nextPct = validOverallPct
-                nextPctSource = BatterySource.HFP_PRIMARY_FALLBACK
-                nextPctUpdatedAt = overallTs
-                pctUpdated = true
-            }
+        // Stale response protection: if a newer reading arrived AFTER this RFCOMM query started
+        // (e.g., BLE Left=95% -> RFCOMM starts -> BLE Left=98% -> RFCOMM returns 97%), REJECT!
+        if (current.percentage != null && currentPctTs >= orderingTs) {
+            return ComponentMergeOutcome(
+                state = current,
+                percentageUpdated = false,
+                chargingUpdated = false,
+                presenceUpdated = false
+            )
         }
 
-        // 3. Component-specific HFP charging metadata (keys 13/14/15) - independent of percentage!
-        var nextCharging = current.charging
-        var nextChargingSource = current.chargingSource
-        var nextChargingUpdatedAt = current.chargingUpdatedAt
-        var chargingUpdated = false
-
-        if (hfpComponentCharging != null && metaTs > 0L) {
-            val bleChargingIsNewerOrEqual = current.chargingSource == BatterySource.BLE &&
-                current.charging != null &&
-                metaTs <= currentChargeTs
-            val bleChargingIsFresh = current.chargingSource == BatterySource.BLE &&
-                current.charging != null &&
-                (metaTs - currentChargeTs) in 0L..freshnessWindowMs
-            val hfpChargingIsOlder = current.charging != null && metaTs <= currentChargeTs
-
-            if (!bleChargingIsNewerOrEqual && !bleChargingIsFresh && !hfpChargingIsOlder) {
-                nextCharging = hfpComponentCharging
-                nextChargingSource = BatterySource.HFP_COMPONENT
-                nextChargingUpdatedAt = metaTs
-                chargingUpdated = true
-            }
+        // Direct numeric BLE readings (charging != true) remain authoritative while fresh.
+        val bleDirectNumericIsFresh = current.percentageSource == BatterySource.BLE &&
+            current.percentage != null &&
+            current.charging != true &&
+            (receivedAt - currentPctTs) in 0L..freshnessWindowMs
+        if (bleDirectNumericIsFresh) {
+            return ComponentMergeOutcome(
+                state = current,
+                percentageUpdated = false,
+                chargingUpdated = false,
+                presenceUpdated = false
+            )
         }
 
-        // 4. Presence: mark PRESENT only when component-specific HFP metadata arrived and presence was UNKNOWN.
-        var nextPresence = current.presence
-        var nextPresenceUpdatedAt = current.presenceUpdatedAt
-        var presenceUpdated = false
-        if (current.presence == ComponentPresence.UNKNOWN && (pctUpdated || chargingUpdated) &&
-            (validCompPct != null || hfpComponentCharging != null) && metaTs > 0L
-        ) {
-            nextPresence = ComponentPresence.PRESENT
-            nextPresenceUpdatedAt = metaTs
-            presenceUpdated = true
+        // If current percentage was already supplied by RFCOMM, reject older responses.
+        if (current.percentage != null && receivedAt <= currentPctTs) {
+            return ComponentMergeOutcome(
+                state = current,
+                percentageUpdated = false,
+                chargingUpdated = false,
+                presenceUpdated = false
+            )
         }
 
+        val presenceWasUnknown = current.presence == ComponentPresence.UNKNOWN
+        val nextPresence = if (presenceWasUnknown) ComponentPresence.PRESENT else current.presence
+        val nextPresenceUpdatedAt = if (presenceWasUnknown) receivedAt else current.presenceUpdatedAt
+
+        // RFCOMM supplies ONLY percentage (and initial presence if UNKNOWN).
+        // Charging state, charging source, and charging timestamp are NEVER fabricated or altered.
         val updatedState = current.copy(
-            percentage = nextPct,
-            charging = nextCharging,
+            percentage = validPct,
             presence = nextPresence,
-            percentageSource = nextPctSource,
-            chargingSource = nextChargingSource,
-            percentageUpdatedAt = nextPctUpdatedAt,
-            chargingUpdatedAt = nextChargingUpdatedAt,
+            percentageSource = BatterySource.RFCOMM,
+            percentageUpdatedAt = receivedAt,
             presenceUpdatedAt = nextPresenceUpdatedAt
         )
 
         return ComponentMergeOutcome(
             state = updatedState,
-            percentageUpdated = pctUpdated,
-            chargingUpdated = chargingUpdated,
-            presenceUpdated = presenceUpdated
+            percentageUpdated = true,
+            chargingUpdated = false,
+            presenceUpdated = presenceWasUnknown
         )
     }
 }

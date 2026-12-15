@@ -7,8 +7,7 @@ import com.example.ble.NoiseBleDecoder.ChargingState
  */
 enum class BatterySource(val displayLabel: String) {
     BLE("BLE 0x4351"),
-    HFP_COMPONENT("HFP Metadata"),
-    HFP_PRIMARY_FALLBACK("HFP Primary Fallback"),
+    RFCOMM("Classic RFCOMM"),
     NONE("None")
 }
 
@@ -23,7 +22,7 @@ enum class ComponentPresence(val displayLabel: String) {
 }
 
 /**
- * Unified per-component telemetry model shared across BLE 0x4351, Classic Bluetooth HFP,
+ * Unified per-component telemetry model shared across BLE 0x4351, Classic Bluetooth RFCOMM,
  * DataStore persistence, Dashboard, Detail screens, BLE Inspector, Notifications, and Widgets.
  *
  * Percentage, charging, and presence timestamps are strictly independent so a charging-only

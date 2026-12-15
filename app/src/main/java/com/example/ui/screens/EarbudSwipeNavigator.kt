@@ -40,7 +40,7 @@ data class EarbudTelemetryDisplay(
 
 /**
  * Pure-Kotlin projection mapping [EarbudSide] and [NoiseBudsUiState] to the exact unified
- * telemetry shown on the Earbud Detail screen without altering underlying BLE/HFP state.
+ * telemetry shown on the Earbud Detail screen without altering underlying BLE/RFCOMM state.
  */
 fun resolveEarbudTelemetry(
     side: EarbudSide,

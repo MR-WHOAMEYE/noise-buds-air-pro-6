@@ -8,11 +8,11 @@ import com.example.ble.BleDiagnosticsSnapshot
 import com.example.ble.BleDiagnosticsTracker
 import com.example.ble.BlePipelineLogger
 import com.example.ble.BleScanState
-import com.example.ble.ClassicHfpBatteryMonitor
+import com.example.ble.ClassicRfcommBatteryClient
 import com.example.ble.DiscoveredNoiseDevice
-import com.example.ble.HfpTelemetrySnapshot
 import com.example.ble.NoiseBleDecoder
 import com.example.ble.NoiseBleScannerManager
+import com.example.ble.RfcommDiagnosticsSnapshot
 import com.example.ble.ScanCaller
 import com.example.data.BatteryRepository
 import com.example.data.ComponentBatteryState
@@ -47,7 +47,7 @@ data class NoiseBudsUiState(
     val connectErrorMessage: String? = null,
     val isDiscoverySkipped: Boolean = false,
     val diagnostics: BleDiagnosticsSnapshot = BleDiagnosticsSnapshot(),
-    val hfpSnapshot: HfpTelemetrySnapshot = HfpTelemetrySnapshot(),
+    val rfcommDiagnostics: RfcommDiagnosticsSnapshot = RfcommDiagnosticsSnapshot(),
     val hasBlePermissions: Boolean = false,
     val isBluetoothEnabled: Boolean = false,
     val nowMillis: Long = System.currentTimeMillis()
@@ -153,7 +153,7 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
     private val appContext = application.applicationContext
     private val repository = BatteryRepository.getInstance(appContext)
     private val scannerManager = NoiseBleScannerManager.getInstance(appContext)
-    private val hfpMonitor = ClassicHfpBatteryMonitor.getInstance(appContext)
+    private val rfcommClient = ClassicRfcommBatteryClient.getInstance(appContext)
     private val diagnosticsTracker = BleDiagnosticsTracker.shared
     private val discoveryController = DeviceDiscoveryController(
         scanner = scannerManager,
@@ -172,9 +172,9 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
         _hasBlePermissions,
         _isBluetoothEnabled,
         _clockMillis,
-        hfpMonitor.snapshot
-    ) { perms, btOn, now, hfpSnap ->
-        SystemFlags(perms, btOn, now, hfpSnap)
+        rfcommClient.diagnostics
+    ) { perms, btOn, now, rfcommDiag ->
+        SystemFlags(perms, btOn, now, rfcommDiag)
     }
 
     private val discoverySelectionFlow = combine(
@@ -231,7 +231,7 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
             connectErrorMessage = discoverySnap.connectError,
             isDiscoverySkipped = discoverySnap.isDiscoverySkipped,
             diagnostics = diag,
-            hfpSnapshot = sys.hfpSnapshot,
+            rfcommDiagnostics = sys.rfcommDiagnostics,
             hasBlePermissions = sys.hasPermissions,
             isBluetoothEnabled = sys.btEnabled,
             nowMillis = evaluationNow
@@ -246,27 +246,27 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
     )
 
     init {
-        // Safe one-shot startup poll of bonded Classic Bluetooth HFP status (isolated from BLE)
-        hfpMonitor.pollBondedTargetAsync()
+        // Rate-limited optional Classic RFCOMM telemetry query on launch (strictly isolated from BLE)
+        rfcommClient.triggerQueryAsync(reason = "App launch", isManual = false)
 
         // Tick clock every 30s so relative timestamps and Live->Stale transitions remain accurate
         viewModelScope.launch {
             while (isActive) {
                 delay(30_000L)
                 _clockMillis.value = System.currentTimeMillis()
-                refreshSystemStatus(pollHfp = false)
+                refreshSystemStatus(triggerRfcomm = false)
             }
         }
     }
 
     fun requiredRuntimePermissions(): Array<String> = scannerManager.requiredRuntimePermissions()
 
-    fun refreshSystemStatus(pollHfp: Boolean = true) {
+    fun refreshSystemStatus(triggerRfcomm: Boolean = true) {
         _hasBlePermissions.value = scannerManager.hasBleScanPermissions()
         _isBluetoothEnabled.value = scannerManager.isBluetoothEnabled()
         _clockMillis.value = System.currentTimeMillis()
-        if (pollHfp) {
-            hfpMonitor.pollBondedTargetAsync()
+        if (triggerRfcomm) {
+            rfcommClient.triggerQueryAsync(reason = "Foreground resume", isManual = false)
         }
     }
 
@@ -274,17 +274,23 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
         durationSeconds: Int? = null,
         caller: ScanCaller = ScanCaller.DASHBOARD
     ) {
-        refreshSystemStatus(pollHfp = true)
+        refreshSystemStatus(triggerRfcomm = false)
         scannerManager.startScanBurst(
             durationSeconds = durationSeconds,
             discoveryMode = false,
             caller = caller,
             replaceExisting = true
         )
+        rfcommClient.triggerQueryAsync(reason = "Manual refresh", isManual = true)
+    }
+
+    fun triggerManualRfcommQuery() {
+        refreshSystemStatus(triggerRfcomm = false)
+        rfcommClient.triggerQueryAsync(reason = "Manual RFCOMM diagnostic query", isManual = true)
     }
 
     fun enterDiscovery() {
-        refreshSystemStatus(pollHfp = false)
+        refreshSystemStatus(triggerRfcomm = false)
         discoveryController.enterDiscovery(
             hasBlePermissions = _hasBlePermissions.value,
             isBluetoothEnabled = _isBluetoothEnabled.value
@@ -292,7 +298,7 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun syncDiscoveryConditions() {
-        refreshSystemStatus(pollHfp = false)
+        refreshSystemStatus(triggerRfcomm = false)
         discoveryController.syncSystemConditions(
             hasBlePermissions = _hasBlePermissions.value,
             isBluetoothEnabled = _isBluetoothEnabled.value
@@ -300,7 +306,7 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun rescanDiscovery() {
-        refreshSystemStatus(pollHfp = false)
+        refreshSystemStatus(triggerRfcomm = false)
         discoveryController.rescan(
             hasBlePermissions = _hasBlePermissions.value,
             isBluetoothEnabled = _isBluetoothEnabled.value
@@ -316,8 +322,12 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun connectSelectedDevice(onPersistedNavigate: () -> Unit) {
         viewModelScope.launch {
+            val selectedMac = discoveryController.selectedDiscoveryMac.value.orEmpty()
             discoveryController.connectSelectedDevice {
-                hfpMonitor.pollBondedTargetAsync()
+                if (selectedMac.isNotBlank()) {
+                    rfcommClient.resetForTargetChange(selectedMac)
+                }
+                rfcommClient.triggerQueryAsync(reason = "Device connected", isManual = false)
                 onPersistedNavigate()
             }
         }
@@ -332,13 +342,13 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
     )
 
     /**
-     * Starts passive 0x4351 telemetry monitoring and event-driven HFP monitoring when entering
-     * Dashboard after real device onboarding or foreground resume, provided permissions and
-     * Bluetooth are active. Skips auto-monitoring if user bypassed discovery via debug-only Skip.
+     * Starts passive 0x4351 telemetry monitoring and triggers a rate-limited Classic RFCOMM query
+     * when entering Dashboard after real device onboarding or foreground resume, provided
+     * permissions and Bluetooth are active. Skips auto-monitoring if user bypassed discovery via
+     * debug-only Skip.
      */
     fun onDashboardEntered() {
-        refreshSystemStatus(pollHfp = false)
-        hfpMonitor.startMonitoring()
+        refreshSystemStatus(triggerRfcomm = false)
         viewModelScope.launch {
             val persisted = repository.getCurrentState()
             val skipped = discoveryController.isDiscoverySkipped.value
@@ -350,6 +360,7 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
             )
             if (shouldMonitor) {
                 scannerManager.ensureTelemetryMonitoring(caller = ScanCaller.DASHBOARD)
+                rfcommClient.triggerQueryAsync(reason = "Dashboard entered", isManual = false)
             }
         }
     }
@@ -357,9 +368,9 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
     fun onDashboardStopped() {
         scannerManager.stopScan(callerFilter = ScanCaller.DASHBOARD)
         viewModelScope.launch {
-            val keepHfpForService = repository.getCurrentState().backgroundMonitoringEnabled
-            if (!keepHfpForService) {
-                hfpMonitor.stopMonitoring()
+            val keepActiveForService = repository.getCurrentState().backgroundMonitoringEnabled
+            if (!keepActiveForService) {
+                rfcommClient.cancelActiveQuery()
             }
         }
     }
@@ -373,7 +384,8 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
         if (!NoiseBleDecoder.isValidMacAddress(cleaned)) return false
         viewModelScope.launch {
             repository.setTargetMacAddress(cleaned)
-            hfpMonitor.pollBondedTargetAsync()
+            rfcommClient.resetForTargetChange(cleaned)
+            rfcommClient.triggerQueryAsync(reason = "Target MAC updated", isManual = false)
             WidgetUpdater.refreshAll(appContext)
         }
         return true
@@ -382,7 +394,9 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
     fun adoptDetectedMacAddress() {
         viewModelScope.launch {
             if (repository.adoptDetectedMacAsTarget()) {
-                hfpMonitor.pollBondedTargetAsync()
+                val adoptedMac = repository.getCurrentState().targetMacAddress
+                rfcommClient.resetForTargetChange(adoptedMac)
+                rfcommClient.triggerQueryAsync(reason = "Detected MAC adopted", isManual = false)
                 WidgetUpdater.refreshAll(appContext)
             }
         }
@@ -433,7 +447,7 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
 
     override fun onCleared() {
         scannerManager.stopUiScans()
-        hfpMonitor.stopMonitoring()
+        rfcommClient.cancelActiveQuery()
         super.onCleared()
     }
 
@@ -441,7 +455,7 @@ class NoiseBudsViewModel(application: Application) : AndroidViewModel(applicatio
         val hasPermissions: Boolean,
         val btEnabled: Boolean,
         val nowMillis: Long,
-        val hfpSnapshot: HfpTelemetrySnapshot
+        val rfcommDiagnostics: RfcommDiagnosticsSnapshot
     )
 
     private data class DiscoverySelectionSnapshot(
