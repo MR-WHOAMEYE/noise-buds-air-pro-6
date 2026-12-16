@@ -1,75 +1,74 @@
 <?xml version="1.0" encoding="utf-8"?>
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Base deep translucent navy -> charcoal -> subtle indigo-plum glass gradient -->
+    <!-- Base frosted dark navy/charcoal/indigo-plum glass gradient -->
     <item>
         <shape android:shape="rectangle">
             <corners android:radius="22dp" />
             <gradient
-                android:angle="315"
+                android:angle="135"
+                android:startColor="#E0131C33"
                 android:centerColor="#DC19182B"
                 android:endColor="#E00F131F"
-                android:startColor="#E0131C33"
                 android:type="linear" />
         </shape>
     </item>
 
-    <!-- Subtle top-left cool slate-blue atmospheric tint -->
+    <!-- Cool slate-blue ambient top-left glow -->
     <item>
         <shape android:shape="rectangle">
             <corners android:radius="22dp" />
             <gradient
-                android:centerX="0.22"
-                android:centerY="0.18"
-                android:endColor="#00121828"
-                android:gradientRadius="85%p"
-                android:startColor="#264D69A8"
+                android:centerX="0.18"
+                android:centerY="0.16"
+                android:gradientRadius="260dp"
+                android:startColor="#2C4F78B8"
+                android:endColor="#00131C33"
                 android:type="radial" />
         </shape>
     </item>
 
-    <!-- Subtle bottom-right plum-violet depth tint -->
+    <!-- Soft indigo-plum ambient bottom-right tint -->
     <item>
         <shape android:shape="rectangle">
             <corners android:radius="22dp" />
             <gradient
-                android:centerX="0.82"
-                android:centerY="0.86"
-                android:endColor="#00121828"
-                android:gradientRadius="75%p"
-                android:startColor="#205E3E82"
+                android:centerX="0.86"
+                android:centerY="0.88"
+                android:gradientRadius="240dp"
+                android:startColor="#265E3F8A"
+                android:endColor="#00101420"
                 android:type="radial" />
         </shape>
     </item>
 
-    <!-- Soft top-edge glass specular sheen -->
+    <!-- Subtle vertical top specular glass sheen -->
     <item>
         <shape android:shape="rectangle">
             <corners android:radius="22dp" />
             <gradient
                 android:angle="270"
+                android:startColor="#1EFFFFFF"
                 android:centerColor="#07FFFFFF"
-                android:centerY="0.34"
                 android:endColor="#00FFFFFF"
-                android:startColor="#24FFFFFF"
                 android:type="linear" />
         </shape>
     </item>
 
-    <!-- Subtle inner glass highlight inset -->
+    <!-- Inner specular highlight edge -->
     <item
-        android:bottom="1.5dp"
-        android:left="1.5dp"
-        android:right="1.5dp"
-        android:top="1.5dp">
+        android:top="1dp"
+        android:left="1dp"
+        android:right="1dp"
+        android:bottom="1dp">
         <shape android:shape="rectangle">
-            <corners android:radius="20.5dp" />
+            <corners android:radius="21dp" />
             <stroke
                 android:width="0.75dp"
-                android:color="#19FFFFFF" />
+                android:color="#1EFFFFFF" />
         </shape>
     </item>
 
-    <!-- Fine outer translucent white glass border -->
+    <!-- Crisp translucent outer glass rim -->
     <item>
         <shape android:shape="rectangle">
             <corners android:radius="22dp" />

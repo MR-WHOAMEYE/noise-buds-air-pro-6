@@ -1,33 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?>
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Base compact glassmorphism gradient -->
+    <!-- Base frosted dark glass gradient sized for compact 2x1 widgets -->
     <item>
         <shape android:shape="rectangle">
             <corners android:radius="18dp" />
             <gradient
-                android:angle="315"
+                android:angle="135"
+                android:startColor="#E0131C33"
                 android:centerColor="#DC19182B"
                 android:endColor="#E00F131F"
-                android:startColor="#E0131C33"
                 android:type="linear" />
         </shape>
     </item>
 
-    <!-- Top specular glass sheen -->
+    <!-- Top-left cool glass reflection -->
     <item>
         <shape android:shape="rectangle">
             <corners android:radius="18dp" />
             <gradient
                 android:angle="270"
+                android:startColor="#20FFFFFF"
                 android:centerColor="#08FFFFFF"
-                android:centerY="0.4"
                 android:endColor="#00FFFFFF"
-                android:startColor="#22FFFFFF"
                 android:type="linear" />
         </shape>
     </item>
 
-    <!-- Fine translucent white rim -->
+    <!-- Outer translucent rim -->
     <item>
         <shape android:shape="rectangle">
             <corners android:radius="18dp" />
