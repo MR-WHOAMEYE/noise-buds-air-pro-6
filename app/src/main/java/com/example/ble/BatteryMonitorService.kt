@@ -95,8 +95,19 @@ class BatteryMonitorService : Service() {
         serviceScope.launch {
             val notificationManager =
                 getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            var lastWidgetFingerprint: String? = null
             repository.stateFlow.collectLatest { state ->
                 notificationManager.notify(NOTIFICATION_ID, buildNotification(state))
+                val fingerprint = buildString {
+                    append(state.leftPercent).append('|').append(state.leftChargingState).append('|').append(state.leftPresence).append('|')
+                    append(state.rightPercent).append('|').append(state.rightChargingState).append('|').append(state.rightPresence).append('|')
+                    append(state.casePercent).append('|').append(state.caseChargingState).append('|').append(state.casePresence).append('|')
+                    append(state.lastSyncedAt).append('|').append(state.lastRefreshStatus).append('|').append(state.swapLeftRight)
+                }
+                if (fingerprint != lastWidgetFingerprint) {
+                    lastWidgetFingerprint = fingerprint
+                    com.example.widget.WidgetUpdater.refreshAll(applicationContext)
+                }
             }
         }
     }

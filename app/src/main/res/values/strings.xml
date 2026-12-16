@@ -120,9 +120,9 @@
     <string name="settings_privacy_desc">100% on-device · Zero cloud or location tracking</string>
 
     <!-- Widgets & Notification -->
-    <string name="widget_name_4x1">Noise Buds (4×1)</string>
-    <string name="widget_name_2x1">Noise Buds (2×1)</string>
-    <string name="widget_description">Monochrome live battery monitor for Noise Air Buds Pro 6 Left, Right, and Charging Case.</string>
+    <string name="widget_name_4x1">Noise Buds (Wide)</string>
+    <string name="widget_name_2x1">Noise Buds (Compact)</string>
+    <string name="widget_description">Glassmorphism circular battery dashboard for Noise Air Buds Pro 6 Left, Right, and Charging Case.</string>
     <string name="notification_channel_name">Noise Buds Battery Monitor</string>
     <string name="notification_channel_desc">Shows live Left, Right, and Charging Case battery levels for Noise Air Buds Pro 6.</string>
 </resources>
