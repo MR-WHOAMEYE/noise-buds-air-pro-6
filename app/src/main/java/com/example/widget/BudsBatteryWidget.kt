@@ -139,7 +139,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
         Column(
             modifier = GlanceModifier
                 .fillMaxSize()
-                .padding(horizontal = 12.dp, vertical = 7.dp),
+                .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             // Top Header: Device name + Frosted freshness pill
@@ -151,7 +151,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
                     text = state.deviceName.ifBlank { NoiseBleDecoder.DEFAULT_DEVICE_NAME },
                     style = TextStyle(
                         color = WidgetGlassPalette.TextPrimary,
-                        fontSize = 11.5.sp,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                     ),
                     maxLines = 1,
@@ -162,7 +162,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
                     modifier = GlanceModifier
                         .background(ImageProvider(R.drawable.bg_widget_glass_pill))
                         .cornerRadius(99.dp)
-                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                        .padding(horizontal = 9.dp, vertical = 2.5.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -187,7 +187,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
                 FullRingColumn(
                     label = "LEFT",
                     ringBitmap = rings.fullLeft,
-                    ringSize = 46.dp,
+                    ringSize = 78.dp,
                     percent = state.leftPercent,
                     chargingState = state.leftChargingState,
                     presence = state.leftPresence,
@@ -202,7 +202,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
                 FullRingColumn(
                     label = "RIGHT",
                     ringBitmap = rings.fullRight,
-                    ringSize = 46.dp,
+                    ringSize = 78.dp,
                     percent = state.rightPercent,
                     chargingState = state.rightChargingState,
                     presence = state.rightPresence,
@@ -217,7 +217,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
                 FullRingColumn(
                     label = "CASE",
                     ringBitmap = rings.fullCase,
-                    ringSize = 46.dp,
+                    ringSize = 78.dp,
                     percent = state.casePercent,
                     chargingState = state.caseChargingState,
                     presence = state.casePresence,
@@ -263,7 +263,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
         Row(
             modifier = GlanceModifier
                 .fillMaxSize()
-                .padding(horizontal = 10.dp, vertical = 5.dp),
+                .padding(horizontal = 10.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(
@@ -316,7 +316,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
             Spacer(modifier = GlanceModifier.width(6.dp))
 
             Column(
-                modifier = GlanceModifier.width(52.dp),
+                modifier = GlanceModifier.width(56.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -324,13 +324,13 @@ class BudsBatteryWidget : GlanceAppWidget() {
                     text = statusLabel,
                     style = TextStyle(
                         color = statusColor,
-                        fontSize = 9.sp,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.Bold
                     ),
                     maxLines = 1
                 )
                 Spacer(modifier = GlanceModifier.height(3.dp))
-                CompactRefreshIconButton(sizeDp = 24)
+                CompactRefreshIconButton(sizeDp = 28)
             }
         }
     }
@@ -455,12 +455,12 @@ class BudsBatteryWidget : GlanceAppWidget() {
                 contentScale = ContentScale.Fit,
                 modifier = GlanceModifier.size(ringSize)
             )
-            Spacer(modifier = GlanceModifier.height(2.dp))
+            Spacer(modifier = GlanceModifier.height(4.dp))
             Text(
                 text = percentText,
                 style = TextStyle(
                     color = percentColor,
-                    fontSize = 15.sp,
+                    fontSize = 22.sp,
                     fontWeight = FontWeight.Bold
                 ),
                 maxLines = 1
@@ -469,7 +469,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
                 text = subLabel,
                 style = TextStyle(
                     color = WidgetGlassPalette.TextMuted,
-                    fontSize = 8.5.sp,
+                    fontSize = 10.sp,
                     fontWeight = FontWeight.Medium
                 ),
                 maxLines = 1
@@ -499,14 +499,14 @@ class BudsBatteryWidget : GlanceAppWidget() {
                 provider = ImageProvider(ringBitmap),
                 contentDescription = contentDesc,
                 contentScale = ContentScale.Fit,
-                modifier = GlanceModifier.size(28.dp)
+                modifier = GlanceModifier.size(42.dp)
             )
             Spacer(modifier = GlanceModifier.height(1.dp))
             Text(
                 text = percentText,
                 style = TextStyle(
                     color = percentColor,
-                    fontSize = 11.5.sp,
+                    fontSize = 14.5.sp,
                     fontWeight = FontWeight.Bold
                 ),
                 maxLines = 1
@@ -558,21 +558,21 @@ class BudsBatteryWidget : GlanceAppWidget() {
                 .background(ImageProvider(R.drawable.bg_widget_glass_pill))
                 .cornerRadius(99.dp)
                 .clickable(actionRunCallback<RefreshBatteryWidgetAction>())
-                .padding(horizontal = 8.dp, vertical = 3.dp),
+                .padding(horizontal = 9.dp, vertical = 3.5.dp),
             contentAlignment = Alignment.Center
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Image(
                     provider = ImageProvider(R.drawable.ic_widget_refresh),
                     contentDescription = "Refresh battery",
-                    modifier = GlanceModifier.size(11.dp)
+                    modifier = GlanceModifier.size(12.dp)
                 )
                 Spacer(modifier = GlanceModifier.width(4.dp))
                 Text(
                     text = "Refresh",
                     style = TextStyle(
                         color = WidgetGlassPalette.TextPrimary,
-                        fontSize = 9.5.sp,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.Bold
                     ),
                     maxLines = 1
@@ -594,7 +594,7 @@ class BudsBatteryWidget : GlanceAppWidget() {
             Image(
                 provider = ImageProvider(R.drawable.ic_widget_refresh),
                 contentDescription = "Refresh battery",
-                modifier = GlanceModifier.size((sizeDp - 7).coerceAtLeast(10).dp)
+                modifier = GlanceModifier.size(((sizeDp * 0.56f).toInt()).coerceAtLeast(10).dp)
             )
         }
     }
@@ -650,8 +650,8 @@ class BudsBatteryWidget : GlanceAppWidget() {
 
     companion object {
         private val COMPACT_2X1 = DpSize(110.dp, 56.dp)
-        private val WIDE_SHORT_4X1 = DpSize(240.dp, 64.dp)
-        private val WIDE_FULL_4X2 = DpSize(240.dp, 120.dp)
+        private val WIDE_SHORT_4X1 = DpSize(250.dp, 72.dp)
+        private val WIDE_FULL_4X2 = DpSize(250.dp, 168.dp)
         private const val REFRESH_FEEDBACK_WINDOW_MS = 20_000L
 
         /**

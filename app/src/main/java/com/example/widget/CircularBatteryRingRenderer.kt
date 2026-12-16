@@ -124,9 +124,9 @@ data class RenderedWidgetRingSet(
  */
 object CircularBatteryRingRenderer {
 
-    const val FULL_RING_SIZE_PX = 156
-    const val SHORT_RING_SIZE_PX = 96
-    const val COMPACT_RING_SIZE_PX = 72
+    const val FULL_RING_SIZE_PX = 192
+    const val SHORT_RING_SIZE_PX = 120
+    const val COMPACT_RING_SIZE_PX = 68
 
     private val cacheLock = Any()
     private val productCache = LruCache<ProductAssetKey, Bitmap>(12)
@@ -321,7 +321,7 @@ object CircularBatteryRingRenderer {
 
         // Symmetric vertical + horizontal margin keeps Left, Right, and Case rings aligned
         // horizontally even when only one or two components display a 12 o'clock charging bolt.
-        val strokeWidth = (safeSize * 0.095f).coerceAtLeast(3f)
+        val strokeWidth = (safeSize * 0.098f).coerceAtLeast(3f)
         val margin = strokeWidth * 1.38f
         val cx = safeSize / 2f
         val cy = safeSize / 2f
@@ -382,7 +382,7 @@ object CircularBatteryRingRenderer {
 
         // 4. Real Noise Air Buds Pro 6 PNG inside the circular ring
         val innerDiameter = ((radius - strokeWidth * 0.65f) * 2f).coerceAtLeast(10f)
-        val assetRatio = if (spec.kind == WidgetComponentKind.CASE) 0.68f else 0.78f
+        val assetRatio = if (spec.kind == WidgetComponentKind.CASE) 0.74f else 0.84f
         val targetMaxPx = (innerDiameter * assetRatio).roundToInt().coerceAtLeast(10)
         val productBitmap = loadScaledProductBitmap(context, spec.kind.drawableResId, targetMaxPx)
         if (productBitmap != null && !productBitmap.isRecycled) {

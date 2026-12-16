@@ -175,12 +175,16 @@ class BudsWidgetRendererTest {
 
     @Test
     fun responsiveLayoutTierSelectsCompactWideShortAndWideFullCorrectly() {
+        assertEquals(192, CircularBatteryRingRenderer.FULL_RING_SIZE_PX)
+        assertEquals(120, CircularBatteryRingRenderer.SHORT_RING_SIZE_PX)
+        assertEquals(68, CircularBatteryRingRenderer.COMPACT_RING_SIZE_PX)
+
         assertEquals(WidgetLayoutTier.COMPACT_2X1, CircularBatteryRingRenderer.resolveLayoutTier(110f, 56f))
         assertEquals(WidgetLayoutTier.COMPACT_2X1, CircularBatteryRingRenderer.resolveLayoutTier(185f, 120f))
-        assertEquals(WidgetLayoutTier.WIDE_SHORT_4X1, CircularBatteryRingRenderer.resolveLayoutTier(240f, 64f))
+        assertEquals(WidgetLayoutTier.WIDE_SHORT_4X1, CircularBatteryRingRenderer.resolveLayoutTier(250f, 72f))
         assertEquals(WidgetLayoutTier.WIDE_SHORT_4X1, CircularBatteryRingRenderer.resolveLayoutTier(300f, 96f))
-        assertEquals(WidgetLayoutTier.WIDE_FULL_4X2, CircularBatteryRingRenderer.resolveLayoutTier(240f, 120f))
-        assertEquals(WidgetLayoutTier.WIDE_FULL_4X2, CircularBatteryRingRenderer.resolveLayoutTier(320f, 156f))
+        assertEquals(WidgetLayoutTier.WIDE_FULL_4X2, CircularBatteryRingRenderer.resolveLayoutTier(250f, 168f))
+        assertEquals(WidgetLayoutTier.WIDE_FULL_4X2, CircularBatteryRingRenderer.resolveLayoutTier(320f, 190f))
     }
 
     @Test
